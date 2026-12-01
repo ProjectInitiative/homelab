@@ -369,15 +369,12 @@ apps:
               - peer-range-read
               - group-heartbeat=5s
               - remote-timeout=60s
-            env:
-              - name: JFS_RSA_PASSPHRASE
-                valueFrom:
-                  secretKeyRef:
-                    name: juicefs-creds-cache
-                    key: passphrase
+          # RSA passphrase no longer injected per-mount here: the shared
+          # credential secret carries it via the documented 'envs' mechanism
+          # (juicefs-creds-cache key 'envs'), which applies to mount pods AND
+          # CSI Jobs (create/delete volume), not just mount pods.
           # Patch 2 — mcp-staging: plain mount, NO custom image (CSI default
-          # is multi-arch upstream), NO ring membership. Only the passphrase
-          # env is required (same encrypted filesystem). Name-scoped so it
+          # is multi-arch upstream), NO ring membership. Name-scoped so it
           # can never merge with the ring patch above.
           - pvcSelector:
               matchName: mcp-staging
@@ -390,12 +387,6 @@ apps:
               - buffer-size=1G
               - max-downloads=200
               - cache-eviction=lru
-            env:
-              - name: JFS_RSA_PASSPHRASE
-                valueFrom:
-                  secretKeyRef:
-                    name: juicefs-creds-cache
-                    key: passphrase
           # (Rename dance: when model-cache-ephemeral-v2 renames back to
           # model-cache-ephemeral after old-model-cache teardown, patch 1's
           # matchName follows.)
