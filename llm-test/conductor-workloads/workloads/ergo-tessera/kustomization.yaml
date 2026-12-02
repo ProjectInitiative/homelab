@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# ergo-tessera — STAGED prep lane for Amazon Ergo on the tessera engine.
+# Pull + compile plumbing only: no serving manifests, no ManagedWorkload yet.
+# See README.md for the activation gate (quant not released as of 2026-12-01).
+
+resources:
+  - 05-model-pull.yaml
+  - 10-kernel-cache-warm.yaml

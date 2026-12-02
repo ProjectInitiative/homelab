@@ -1,0 +1,148 @@
+# Amazon Ergo exlr8 (mul1 @ K2/K3/K4) cache preload — generic puller, staged,
+# resumable. PATTERN: glm53-exlr8-k4/05-model-pull.yaml.
+#
+# STATUS: STAGED. The kindlingai ergo exlr8 release does not exist on HF yet
+# (campfire job ergo-mul1 is still encoding; the campfire account was also
+# paused as of 2026-12-01). The pin below is a DELIBERATE PLACEHOLDER marked
+# with a sentinel so nobody mistakes it for a verified pin: the Job fails fast
+# with a clear message until an operator replaces it from the real release.
+#
+# When the release lands:
+#   1. Resolve the real repo + revision (campfire job page links it; expect
+#      kindlingai/ergo-exlr8-... or bertholomus/...-exlr8-...).
+#   2. Replace both ETSERAO_REV and ETSERAO_REPO below (keep the
+#      PLACEHOLDER guard until both are real).
+#   3. Set the expected byte/file totals in the receipt check once known;
+#      loosen them to counts>=1 for the first run if the release shape is
+#      not yet documented.
+#   4. Un-suspend (README runbook). Resumable: backoffLimit max + OnFailure
+#      keeps puller .part resume intact.
+#
+# Uses the GENERIC puller image (llm-test/puller). Cluster routing: this node
+# is not a dgx-spark node; plain WAN pull onto the shared RWX model-cache PVC.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-tessera-cache-pull-v1
+  namespace: llm-test
+  labels:
+    app: ergo-tessera-cache-pull
+    lane: ergo-tessera
+    purpose: model-cache-preload
+spec:
+  suspend: true
+  ttlSecondsAfterFinished: 604800
+  backoffLimit: 2147483647
+  activeDeadlineSeconds: 86400
+  template:
+    metadata:
+      labels:
+        app: ergo-tessera-cache-pull
+        lane: ergo-tessera
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      containers:
+        - name: puller
+          image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            - {name: RATE, value: "62500000"}
+            - {name: MAX_FILE_WORKERS, value: "6"}
+            - {name: MAX_REPO_WORKERS, value: "1"}
+            - {name: PROGRESS_INTERVAL, value: "30"}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - {name: RECEIPT_PATH, value: /models/.ergo-tessera-pull-receipt.json}
+            - name: PULL_MODELS
+              value: >-
+                ETSERAO_REPO@ETSERAO_REV#config.json|generation_config.json|tokenizer*.json|chat_template*|manifests/*|dense/*|index-slices/tp4/*|experts/*.index.safetensors|experts/*.k4.safetensors|hashes/*
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: huggingface
+                  key: HF_TOKEN
+                  optional: true
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              repo=ETSERAO_REPO
+              rev=ETSERAO_REV
+              case "$repo/$rev" in
+                ETSERAO_REPO/ETSERAO_REV|*PLACEHOLDER*)
+                  echo "ergo-tessera: checkpoint pin is still a placeholder; the ergo exlr8 release is not out yet." >&2
+                  echo "Update 05-model-pull.yaml (ETSERAO_REPO/ETSERAO_REV) from the campfire ergo-mul1 job page, then re-run." >&2
+                  exit 78
+                  ;;
+              esac
+              marker=/models/.ergo-tessera-download-complete.json
+              snap=/models/.cache/huggingface/hub/models--${repo//\//--}/snapshots/$rev
+              rm -f "$marker"
+              python3 /opt/puller/puller.py
+              python3 - "$snap" "$repo" "$rev" "$marker" <<'PY'
+              import hashlib, json, pathlib, sys
+              root, repo, rev, marker = (pathlib.Path(sys.argv[1]), *sys.argv[2:4], pathlib.Path(sys.argv[4]))
+
+              # 1. metadata present
+              required = ["config.json", "tokenizer.json", "tokenizer_config.json"]
+              missing = [n for n in required if not (root / n).is_file()]
+              if missing:
+                  raise SystemExit(f"missing metadata: {missing}")
+
+              # 2. manifest parses (exlr8 releases carry manifests/; widths are
+              #    ints 2=K2 3=K3 4=K4). Accept any width mix for the first
+              #    release; tighten to the documented profile once known.
+              manifests = sorted((root / "manifests").glob("*.json")) if (root / "manifests").is_dir() else []
+              if not manifests:
+                  raise SystemExit("no manifests/*.json downloaded; include filter or release shape mismatch")
+              widths = set()
+              def collect(node):
+                  if isinstance(node, dict):
+                      for v in node.values(): collect(v)
+                  elif isinstance(node, list):
+                      for v in node: collect(v)
+                  elif isinstance(node, int) and not isinstance(node, bool) and node in (2, 3, 4):
+                      widths.add(node)
+              for m in manifests:
+                  collect(json.loads(m.read_text()))
+              if not widths & {3, 4}:
+                  raise SystemExit(f"manifest width set unexpected: {sorted(widths)}")
+
+              # 3. verify every downloaded expert/dense file against its .sha256
+              hashes = sorted(root.rglob("hashes/*.sha256"))
+              if not hashes:
+                  raise SystemExit("no hash files downloaded")
+              verified = failed = 0
+              for h in hashes:
+                  rel = h.relative_to(root / "hashes")
+                  target = root / rel.with_suffix("")  # strip .sha256
+                  if not target.is_file():
+                      continue  # hash for a file outside our filter (e.g. K2)
+                  want = h.read_text().split()[0]
+                  got = hashlib.sha256(target.read_bytes()).hexdigest()
+                  if got != want:
+                      raise SystemExit(f"hash mismatch: {rel}")
+                  verified += 1
+              total = sum(f.stat().st_size for f in root.rglob("*") if f.is_file())
+              receipt = {
+                  "checkpoint": repo,
+                  "revision": rev,
+                  "filter": "k4+meta (tp4 index slices; k2/k3 skipped pending profile choice)",
+                  "manifests": [m.name for m in manifests],
+                  "widths_seen": sorted(widths),
+                  "hash_files_verified": verified,
+                  "bytes_on_disk": total,
+              }
+              marker.write_text(json.dumps(receipt, indent=2) + "\n")
+              print(f"verified {verified} files, {total/2**30:.1f} GiB on disk", flush=True)
+              PY
+              echo "pull + verify complete: $marker"
+          resources:
+            requests: {cpu: "500m", memory: 1Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: model-cache
