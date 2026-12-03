@@ -283,6 +283,22 @@ catalog:
   juicefs-csi-driver:
     annotations:
       argocd.argoproj.io/sync-wave: "30"
+    vaultSecrets:
+      createAuth: true
+      role: openbao-secrets-operator
+      namespace: production
+      audiences:
+        - vault
+      secrets:
+        - name: juicefs-creds-cache-kube-system
+          mount: k8s
+          # kube-system COPY of the cache-tier record, for the CSI mount-pod
+          # env injection: mount pods run in kube-system and secretKeyRef
+          # cannot cross namespaces, so the mountPodPatch env (JFS_RSA_PASSPHRASE
+          # <- passphrase key) needs this copy. Same OpenBao source of truth
+          # as juicefs-creds-cache in juicefs-platform.
+          path: "juicefs-cache/config"
+          destination: "juicefs-creds-cache"
     sources:
       - repoURL: https://juicedata.github.io/charts/
         chart: juicefs-csi-driver
@@ -337,6 +353,29 @@ catalog:
           mount: k8s
           path: "juicefs/pem"
           destination: "juicefs-key"
+        - name: juicefs-cache-creds
+          mount: k8s
+          # Ephemeral-cache tier (juicefs-cache-sc): Garage bucket
+          # juicefs-mc-cache, metadata DB juicefs_cache (dedicated CNPG DB,
+          # juicefs-cache-database.yaml). Record mirrors juicefs/config schema.
+          # Create the OpenBao record BEFORE syncing — see
+          # bootstrap/base/juicefs-platform/job-format-cache.yaml and
+          # openbao-record-cache.example.md.
+          path: "juicefs-cache/config"
+          destination: "juicefs-creds-cache"
+          # Secret pre-existed from the out-of-band October setup (un-owned,
+          # no VSO owner labels). overwrite is now the generator default; this
+          # entry was the original adopt-and-own case (keel 2026-10-30).
+        - name: juicefs-key-cache
+          mount: k8s
+          # Passphrase-protected RSA pem for the cache tier (RISK-0045: the
+          # format job REFUSES to format with a missing or unencrypted pem).
+          # Generate: openssl genrsa -aes256 -out juicefs-cache.pem 4096
+          path: "juicefs-cache/pem"
+          destination: "juicefs-key-cache"
+          # Same adoption logic as juicefs-cache-creds: any pre-existing secret
+          # (e.g. from manual setup or a retry race) must be owned by VSO or
+          # updates silently never land.
     syncPolicy:
       syncOptions:
         - CreateNamespace=true
@@ -367,7 +406,6 @@ catalog:
           destinationIncludes:
             - username
             - password
-          overwrite: true
         - name: juicefs-dev-postgres-creds
           mount: k8s
           # Dev JuiceFS record (k8s/juicefs-dev/config) holds bucket creds,
@@ -382,7 +420,18 @@ catalog:
           destinationIncludes:
             - username
             - password
-          overwrite: true
+        - name: juicefs-cache-postgres-creds
+          mount: k8s
+          # Cache-tier JuiceFS DB role credentials (juicefs_cache_user) for the
+          # CNPG DatabaseRole. Mirrors the juicefs-dev pair; OpenBao record
+          # k8s/juicefs-cache/config holds username+password (and the full
+          # bucket/metaurl record consumed by the juicefs-platform app above).
+          path: "juicefs-cache/config"
+          destination: "juicefs-cache-postgres-creds"
+          destinationType: "kubernetes.io/basic-auth"
+          destinationIncludes:
+            - username
+            - password
         - name: litellm-postgres-creds
           mount: k8s
           # The same OpenBao record also contains DATABASE_URL and
@@ -393,7 +442,6 @@ catalog:
           destinationIncludes:
             - username
             - password
-          overwrite: true
         - name: forgejo-postgres-creds
           mount: k8s
           # Forgejo DB role credentials (forgejo_user) for the CNPG DatabaseRole.
@@ -403,7 +451,6 @@ catalog:
           destinationIncludes:
             - username
             - password
-          overwrite: true
     syncPolicy:
       automated:
         prune: false
@@ -440,7 +487,6 @@ catalog:
           destination: "garage-admin-token"
           # adopt the pre-seeded secret (created manually while VSO was
           # wedged); without this VSO refuses an un-owned destination
-          overwrite: true
     ignoreDifferences:
       - group: ""
         jsonPointers:
@@ -466,11 +512,19 @@ catalog:
 
   tailscale-operator:
     sources:
-      # Temporary pin to Tailscale main while the ProxyGroup config-refresh fix
-      # lands in a release. Main commit: d064d751fb91fa4ffe39dad42c92862320985a0f.
+      # Pinned to tag v1.106.1 (ca97d565, 2026-11-24): first release lineage
+      # containing the ProxyGroup config-refresh fix that forced the previous
+      # temporary main pin (d064d751, ancestor of v1.106.1). Also brings:
+      # ProxyGroup Pods start in Parallel (no more one-unready-pod-gate),
+      # liveness/readiness probes on ProxyGroup pods, ProxyGroup state Secrets
+      # kept until cleanup finishes, egress port limit 20000.
+      # NOTE on rollout: the Parallel pod-management policy change cannot be
+      # applied in place — the operator deletes the mc-ingress-proxy
+      # StatefulSet with pods orphaned and recreates/adopts them, so expect
+      # brief tailnet HTTPS endpoint flapping during the first sync.
       - repoURL: https://github.com/tailscale/tailscale.git
         path: cmd/k8s-operator/deploy/chart
-        targetRevision: d064d751fb91fa4ffe39dad42c92862320985a0f
+        targetRevision: ca97d565daae99bf53b1f45f28c36ee081a14f04 # v1.106.1
         helm:
           values: |
             apiServerProxyConfig:
@@ -480,11 +534,16 @@ catalog:
               hostname: mc-tailscale-operator
               image:
                 repository: tailscale/k8s-operator
-                digest: sha256:5c1043baaba7228edb6c69ee9f9c70b3e1b27e511527364534cf3244cca71d1e
+                # No versioned k8s-operator image >= v1.106.1 is published yet
+                # (versioned tags stop at v1.104.7, which lacks the ProxyGroup
+                # fixes). Digest = unstable-v1.105.368, the newest main build
+                # (contains all ProxyGroup fixes incl. Parallel pod start).
+                digest: sha256:3fdbe6e08768ed629b45511dd2c103140137994cc631b17daa101feb3370d337
             proxyConfig:
               image:
                 repository: tailscale/tailscale
-                digest: sha256:08a3e029dc36c797633092deaa5e243ae4687980adfa2299c53c49a7252a4914
+                # Matching unstable-v1.105.368 proxy build.
+                digest: sha256:bf0f9f4878dc672d684fc917629a3e6b8d061c15cf3ce2e364f99a7bd5399518
     vaultSecrets:
       createAuth: true
       role: openbao-secrets-operator
@@ -496,7 +555,6 @@ catalog:
           mount: k8s
           path: "tailscale-operator"
           destination: "operator-oauth"
-          overwrite: true
 
   ts-vip-watchdog:
     path: apps/base/ts-vip-watchdog/config
@@ -721,79 +779,113 @@ catalog:
         - CreateNamespace=true
         - ServerSideApply=true
 
-  # Adopt the existing LiteLLM gateway, test proxy, inspector, telemetry, and
-  # stable backend Service without changing their live specifications. Initial
-  # sync is deliberately manual and non-pruning for a safe ownership handoff.
+  # Messaging substrate for the systemone distillation pipeline (OQ-0056):
+  # capture -> chunker/synthetic-gen/labeler fission functions -> label store.
+  # JetStream is PERSISTENT (replay is the point) — 20Gi local-path per pod.
+  # mc hosts the JetStream domain; cc joins as a leafnode (see clusters/cc.yaml
+  # patch) so capture on either side lands in the same streams. Single-server
+  # (not a NATS cluster) until the pipeline proves out.
+  nats:
+    annotations:
+      argocd.argoproj.io/sync-wave: "52"
+    sources:
+      - repoURL: https://nats-io.github.io/k8s/helm/charts/
+        chart: nats
+        targetRevision: 2.15.2
+        helm:
+          values: |
+            config:
+              cluster:
+                enabled: false
+              jetstream:
+                enabled: true
+                fileStore:
+                  enabled: true
+                  pvc:
+                    enabled: true
+                    size: 20Gi
+                    storageClassName: local-path
+            # Leafnode listener for cc to dial in over submariner (enabled via
+            # cluster patch on cc only; see clusters/cc.yaml).
+            # leafnodes:
+            #   enabled: true
+            nats:
+              resources:
+                requests:
+                  cpu: 250m
+                  memory: 512Mi
+                limits:
+                  memory: 2Gi
+    syncPolicy:
+      syncOptions:
+        - CreateNamespace=true
+        - ServerSideApply=true
+
+  # Fission serverless runtime for the distillation pipeline functions
+  # (chunker, synthetic-gen, labeler). Deployed per-cluster alongside the
+  # per-cluster NATS; functions are scheduled cluster-locally and talk to
+  # their own cluster's NATS — no cross-cluster function traffic.
+  fission:
+    annotations:
+      argocd.argoproj.io/sync-wave: "55"
+      # Chronic Degraded (upstream quirk); SkipHealthCheck (sync-option form,
+      # unlike ignore-healthcheck) actually skips wave-gating health waits —
+      # argoproj/argo-cd#22940: ignore-healthcheck is display-only. Without
+      # it the root sync hung on fission (2026-11-20).
+      argocd.argoproj.io/sync-options: SkipHealthCheck=true
+      argocd.argoproj.io/ignore-healthcheck: "true"
+    sources:
+      - repoURL: https://fission.github.io/fission-charts/
+        chart: fission-all
+        targetRevision: 1.27.0
+        helm:
+          values: |
+            serviceType: ClusterIP
+            router:
+              serviceType: ClusterIP
+            # Message-queue trigger uses NATS (not the default Kafka/Streams);
+            # broker points at the same-namespace nats service.
+            mqTrigger:
+              enabled: true
+              messageQueue:
+                type: nats-streaming
+            buildermgr:
+              enabled: true
+            function_controller:
+              enabled: true
+            influxdb:
+              enabled: false
+            prometheus:
+              enabled: false
+    syncPolicy:
+      syncOptions:
+        - CreateNamespace=true
+        - ServerSideApply=true
+
+  # Adopted from manual kubectl management (ownership handoff completed
+  # 2026-10-13). Initial sync was deliberately manual + non-pruning for a safe
+  # handoff; pruning is now enabled — resources removed from Git are deleted
+  # from the cluster (e.g. the old L3 'ai' LB Service replaced by the Ingress).
   ai-proxy:
     path: llm-test/miaai-parity
     annotations:
       argocd.argoproj.io/sync-wave: "120"
+      # Perpetually Progressing; SkipHealthCheck skips wave-gating (see fission note)
+      # NOTE: Replace=true was NEVER in git — it was live-only drift (added
+      # manually during adoption debugging). Declaring it in PR401 made the
+      # root sync destructively replace the ai-proxy Application CR
+      # (delete+recreate with finalizer cascade, "context deadline exceeded",
+      # app Missing). Keep only SkipHealthCheck here.
+      argocd.argoproj.io/sync-options: SkipHealthCheck=true
+      argocd.argoproj.io/ignore-healthcheck: "true"
     syncPolicy:
       automated:
-        prune: false
+        prune: true
         selfHeal: true
-      # Initial adoption intentionally uses Argo's default client-side apply:
-      # the live resources are owned by kubectl-client-side-apply, and forcing
-      # SSA conflicts would be an unnecessary risk during ownership handoff.
+      # Adoption used Argo's default client-side apply; keep that (no SSA
+      # conflicts with historical kubectl-client-side-apply ownership).
       syncOptions: []
 
-  # Cache-only preload for the NVIDIA Flare GLM-5.3 Flash NVFP4/MXFP8
-  # checkpoint. The serving package and Conductor workload are staged later;
-  # this app owns only the resumable raw checkpoint download.
-  flare-glm53:
-    path: llm-test/flare-glm53
-    annotations:
-      argocd.argoproj.io/sync-wave: "123"
-    syncPolicy:
-      automated:
-        prune: false
-        selfHeal: true
-      syncOptions:
-        - ServerSideApply=true
-
-  # Standby-only DeepSeek-V4.1 TensorFold TP2 lane. The cache preload Job is
-  # suspended in Git; Conductor registration lives in conductor-workloads.
-  tensorfold-deepseek-v41:
-    path: llm-test/tensorfold-deepseek-v41
-    annotations:
-      argocd.argoproj.io/sync-wave: "123"
-    syncPolicy:
-      automated:
-        prune: false
-        selfHeal: true
-      syncOptions:
-        - ServerSideApply=true
-
-  # Staged GLM recipe 1104 lane. Conductor owns Deployment replica counts;
-  # keep Standby while the serving-rank startup failure is investigated.
-  glm53-flash-spark-1104:
-    path: llm-test/glm53-flash-spark-1104
-    annotations:
-      argocd.argoproj.io/sync-wave: "123"
-    syncPolicy:
-      automated:
-        prune: false
-        selfHeal: true
-      syncOptions:
-        - ServerSideApply=true
-        - SkipDryRunOnMissingResource=true
-        - RespectIgnoreDifferences=true
-    # desiredState is Conductor's runtime residency switch; allow manual cutovers
-    # without Argo restoring the Git-declared Standby value.
-    ignoreDifferences:
-      - group: apps
-        kind: Deployment
-        jsonPointers:
-          - /spec/replicas
-      - group: conductor.projectinitiative.io
-        kind: ManagedWorkload
-        jsonPointers:
-          - /spec/desiredState
-
-  # Memory watchdog + forensics for the DGX Spark nodes (RISK-0040):
-  # privileged hostPID DaemonSet watching host MemAvailable, snapshots
-  # attribution, SIGKILLs lane ranks on breach; Conductor RecreateTogether
-  # handles recovery. See llm-test/memguard/README.md.
   memguard-dgx:
     path: llm-test/memguard
     annotations:
@@ -812,7 +904,12 @@ catalog:
   # Pools/workload intent now live ONLY in llm-test/conductor-workloads.
   conductor:
     repoURL: https://github.com/ProjectInitiative/conductor.git
-    targetRevision: 0182ad8acef6d258f4c1c7ae96cf645e7ff9d12d
+    # 7b2c32e: capacity-aware multi-resident arbitration (DEC-0063) — slots
+    # are spark units; residents admitted in priority order while demand
+    # fits. Occupancy-aware adjacent placement (9973764) retained.
+    # Controller image sha-7b2c32e index sha256:b2cd54c5811c5072d7554f3e395a6ed45cdce5279a5da8236447eaf842152635
+    # (digest independently HEAD-verified against ghcr.io).
+    targetRevision: 73f27a497a81e6ccad86ebbe2a15d335b8560e47
     path: generator
     plugin:
       name: cdk8s-v1.0
@@ -825,16 +922,21 @@ catalog:
       syncOptions:
         - ServerSideApply=true
 
-  # Homelab-owned Conductor policy. This is intentionally separate from the
-  # operator package so Manage/Observe and workload membership changes do not
-  # require a Conductor code or image revision.
+  # THE app for Conductor-managed workloads: pools + ManagedWorkload intents
+  # AND every lane's serving manifests (llm-test/conductor-workloads/workloads/*).
+  # One owner for the whole workload fleet (DEC-0061 lesson: no per-lane apps; per-workload dirs keep files isolated).
+  # Prune is ON: removing a lane or MW from Git deletes its live objects.
   conductor-workloads:
     path: llm-test/conductor-workloads
     annotations:
       argocd.argoproj.io/sync-wave: "122"
+      # Degraded while lanes recover; don't block the root on its health
+      # (see fission note)
+      argocd.argoproj.io/sync-options: SkipHealthCheck=true
+      argocd.argoproj.io/ignore-healthcheck: "true"
     syncPolicy:
       automated:
-        prune: false
+        prune: true
         selfHeal: true
       syncOptions:
         - ServerSideApply=true
@@ -842,11 +944,18 @@ catalog:
         - RespectIgnoreDifferences=true
     # desiredState is Conductor's runtime residency switch; allow manual cutovers
     # without Argo restoring the Git-declared value for any ManagedWorkload.
+    # Deployment replicas + nodeSelector are Conductor-owned at runtime
+    # (residency + placement pins) — Git declares the template, not the state.
     ignoreDifferences:
       - group: conductor.projectinitiative.io
         kind: ManagedWorkload
         jsonPointers:
           - /spec/desiredState
+      - group: apps
+        kind: Deployment
+        jsonPointers:
+          - /spec/replicas
+          - /spec/template/spec/nodeSelector
 
   # Apps
   tailscale-proxy-groups:
@@ -856,6 +965,12 @@ catalog:
 
   temp-egress-mc:
     path: apps/base/temp-egress-mc/config
+    annotations:
+      # Wave 0 by default = applied first AND health-gates all later waves.
+      # Persistently Progressing -> root sync deadlock (2026-11-20). Same
+      # treatment as the fission note.
+      argocd.argoproj.io/sync-options: SkipHealthCheck=true
+      argocd.argoproj.io/ignore-healthcheck: "true"
 
   temp-egress-cc:
     path: apps/base/temp-egress-cc/config
@@ -864,6 +979,28 @@ catalog:
 
   dnsutils:
     path: apps/base/dnsutils/config
+
+  # Zot OCI registry (staged; intended successor/complement to
+  # docker-registry, backed by the same Garage S3). See
+  # apps/base/zot/config/README.md for schema caveats and pending
+  # verification items.
+  zot:
+    path: apps/base/zot/config
+    vaultSecrets:
+      createAuth: true
+      role: openbao-secrets-operator
+      namespace: production
+      audiences:
+        - vault
+      secrets:
+        - name: zot-s3-creds
+          mount: k8s
+          path: "docker-registry/s3"
+          destination: "zot-s3-creds"
+    syncPolicy:
+      syncOptions:
+        - CreateNamespace=true
+        - ServerSideApply=true
 
   docker-registry:
     path: apps/base/docker-registry/config
@@ -878,7 +1015,6 @@ catalog:
           mount: k8s
           path: "docker-registry/s3"
           destination: "registry-s3-creds"
-          overwrite: true
     syncPolicy:
       automated:
         prune: true
@@ -903,7 +1039,6 @@ catalog:
           mount: k8s
           path: "cert-manager/cloudflare"
           destination: "cloudflare-api-token"
-          overwrite: true
     syncPolicy:
       syncOptions:
         - ServerSideApply=true
@@ -1065,16 +1200,22 @@ catalog:
 
   argo-lite:
     # Dev container supplementing the argo VM (see dotfiles ARGO-LITE-HANDOFF.md
-    # + keel dotfiles record). Home PVC on production juicefs-sc via CSI;
-    # juicefs-dev sidecar mounts the dev FS out-of-band. The sidecar IS
-    # privileged — verified kernel requirement (direct mount(2) needs
-    # CAP_SYS_ADMIN; Bidirectional propagation is privileged-only), scoped
-    # via pod-level automountServiceAccountToken: false + resource caps.
+    # + keel dotfiles record). DEDICATED namespace: the juicefs-dev sidecar is
+    # privileged (verified kernel requirement — direct mount(2) needs
+    # CAP_SYS_ADMIN; Bidirectional propagation is privileged-only), and the
+    # argo ns PSA labels are contended by the argo app (baseline) — co-location
+    # made pod admission depend on which app synced last (2026-11-12). The
+    # namespace.yaml in the app dir carries enforce=privileged; no
+    # managedNamespaceMetadata pod-security here.
+    # Home PVC on production juicefs-sc via CSI; juicefs-dev sidecar mounts
+    # the dev FS out-of-band. Scoped: pod-level automountServiceAccountToken:
+    # false + resource caps.
     path: apps/base/argo-lite/config
-    podSecurity: privileged
     annotations:
       argocd.argoproj.io/sync-wave: "45"
     vaultSecrets:
+      # Own auth resources in the dedicated namespace (no sharing fight — the
+      # argo ns operator-auth/operator-auth-sa belong to the argo app).
       createAuth: true
       role: openbao-secrets-operator
       namespace: production
@@ -1087,6 +1228,14 @@ catalog:
           mount: k8s
           path: "juicefs-dev/config"
           destination: "juicefs-dev-creds"
+        # Stable sshd host key (ed25519 PEM in the `key` field). Without it
+        # the entrypoint generates an ephemeral key each boot and every pod
+        # restart trips clients' known_hosts (REMOTE HOST IDENTIFICATION
+        # CHANGED). Owner put the key in OpenBao 2026-11-13.
+        - name: ssh-host-key
+          mount: k8s
+          path: "argo-lite/ssh-host-key"
+          destination: "argo-lite-ssh-host-key"
     syncPolicy:
       syncOptions:
         - CreateNamespace=true
@@ -1144,6 +1293,11 @@ catalog:
     critical: true
     annotations:
       argocd.argoproj.io/sync-wave: "110"
+      # Chronic Degraded (upstream quirk); SkipHealthCheck (sync-option form,
+      # unlike ignore-healthcheck) actually skips wave-gating health waits —
+      # argoproj/argo-cd#22940: ignore-healthcheck is display-only.
+      argocd.argoproj.io/sync-options: SkipHealthCheck=true
+      argocd.argoproj.io/ignore-healthcheck: "true"
     vaultSecrets:
       createAuth: true
       role: openbao-secrets-operator
@@ -1155,7 +1309,6 @@ catalog:
           mount: k8s
           path: "forgejo/config"
           destination: "forgejo-secrets"
-          overwrite: true
     syncPolicy:
       automated:
         prune: false
@@ -1170,6 +1323,9 @@ catalog:
     path: apps/base/forgejo-runner/config
     annotations:
       argocd.argoproj.io/sync-wave: "120"
+      # Chronic Degraded; SkipHealthCheck skips wave-gating (see fission note)
+      argocd.argoproj.io/sync-options: SkipHealthCheck=true
+      argocd.argoproj.io/ignore-healthcheck: "true"
     vaultSecrets:
       createAuth: true
       role: openbao-secrets-operator
@@ -1181,7 +1337,6 @@ catalog:
           mount: k8s
           path: "forgejo/runner"
           destination: "forgejo-runner-credentials"
-          overwrite: true
     syncPolicy:
       automated:
         prune: false
@@ -1198,6 +1353,9 @@ catalog:
     path: apps/base/forgejo-runner-arm/config
     annotations:
       argocd.argoproj.io/sync-wave: "120"
+      # Chronic Degraded; SkipHealthCheck skips wave-gating (see fission note)
+      argocd.argoproj.io/sync-options: SkipHealthCheck=true
+      argocd.argoproj.io/ignore-healthcheck: "true"
     vaultSecrets:
       createAuth: true
       role: openbao-secrets-operator
@@ -1209,11 +1367,32 @@ catalog:
           mount: k8s
           path: "forgejo/runner-arm"
           destination: "forgejo-runner-arm-credentials"
-          overwrite: true
     syncPolicy:
       automated:
         prune: false
         selfHeal: true
+      syncOptions:
+        - CreateNamespace=true
+        - ServerSideApply=true
+
+  campfire-kimi-k31:
+    path: apps/base/campfire-kimi-k31
+    annotations:
+      argocd.argoproj.io/sync-wave: "40"
+    vaultSecrets:
+      createAuth: true
+      role: openbao-secrets-operator
+      namespace: production
+      audiences:
+        - vault
+      secrets:
+        - name: campfire-api-key
+          mount: k8s
+          path: campfire/kimi-k31/workers
+          destination: campfire-api
+          destinationIncludes:
+            - api-key
+    syncPolicy:
       syncOptions:
         - CreateNamespace=true
         - ServerSideApply=true

@@ -29,6 +29,13 @@
 #     both provided here. No node, link IP, netdev, or mlx5_N is hardcoded.
 #
 # The Deployments intentionally omit `replicas`: Conductor owns scaling and
+# NOTE: member Deployments intentionally declare NO `replicas`. Conductor owns
+# scaling at runtime; a Git-declared value would be re-applied by every Argo
+# sync (SSA — argocd-controller owns /spec/replicas, and RespectIgnoreDifferences
+# only protects fields ABSENT from Git), clobbering Resident lanes on each
+# merge (2026-11-18 incident). ignoreDifferences/RespectIgnoreDifferences
+# preserves the live replicas field on sync; first-ever creation defaults to 1
+# and Conductor immediately corrects per desiredState.
 # coordinated recovery for this dynamic lane. This lane is an exclusive 2-GPU
 # swap with the resident glm53-exl3 pair (same GPUs, host network). Activation
 # order is worker (rank 1) first, then head (rank 0); the head's init gate waits
@@ -515,7 +522,7 @@ spec:
             - name: NCCL_DEBUG
               value: WARN
             - name: NVIDIA_DRIVER_CAPABILITIES
-              value: compute,utility
+              value: "compute,utility"
             - name: PEER_SERVICE
               value: tensorfold-v14-head-rendezvous.llm-test.svc.cluster.local
             - name: NODE_NAME
@@ -817,7 +824,7 @@ spec:
             - name: NCCL_DEBUG
               value: WARN
             - name: NVIDIA_DRIVER_CAPABILITIES
-              value: compute,utility
+              value: "compute,utility"
             - name: PEER_SERVICE
               value: tensorfold-v14-worker-rendezvous.llm-test.svc.cluster.local
             - name: NODE_NAME

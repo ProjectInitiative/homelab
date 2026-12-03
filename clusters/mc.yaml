@@ -80,7 +80,14 @@ apps:
           metadata:
             name: default
           spec:
-            address: http://openbao.openbao.svc.cluster.local:8200
+            # openbao-active selects ONLY the current raft leader (label set by
+            # service_registration). The all-pods `openbao` svc sends ~2/3 of
+            # reads to standbys, which forward to the leader — that forwarding
+            # hop returned 'empty response' during DNS/network flakiness and
+            # wedged VSS syncs (2026-11-28). Direct-to-leader removes it.
+            # Brief zero-endpoint window during leader election is covered by
+            # VSO retry + refreshAfter: 5m.
+            address: http://openbao-active.openbao.svc.cluster.local:8200
         target:
           kind: VaultConnection
           name: default
@@ -88,7 +95,9 @@ apps:
     namespace: openbao-secrets-operator
     helm_values: |
       vault:
-        address: http://openbao.openbao:8200
+        # Must match the VaultConnection above: direct-to-leader, no standby
+        # forwarding hop.
+        address: http://openbao-active.openbao.svc.cluster.local:8200
         auth:
           method: kubernetes
           path: kubernetes_cluster_mc
@@ -120,7 +129,7 @@ apps:
             pvcSelector:
               matchStorageClassName: juicefs-sc
             mountOptions:
-              - cache-dir=/mnt/pool/juicefs
+              - cache-dir=/mnt/jfs-cache
               - cache-size=1500000
               - prefetch=8
               - max-readahead=256M
@@ -132,7 +141,7 @@ apps:
             pvcSelector:
               matchStorageClassName: juicefs-sc
             mountOptions:
-              - cache-dir=/mnt/pool/juicefs
+              - cache-dir=/mnt/jfs-cache
               - cache-size=550000
               - prefetch=8
               - max-readahead=256M
@@ -144,7 +153,7 @@ apps:
             pvcSelector:
               matchStorageClassName: juicefs-sc
             mountOptions:
-              - cache-dir=/mnt/pool/juicefs
+              - cache-dir=/mnt/jfs-cache
               - cache-size=550000
               - prefetch=8
               - max-readahead=256M
@@ -267,12 +276,16 @@ apps:
               - remote-timeout=60s
           # Keep the model-cache target PVC last: CSI v0.33.0 merges matching
           # patches in order and replaces mountOptions with the last list.
-          # This overrides node-local defaults on any node for model-cache only;
-          # model-cache-ephemeral uses a separate StorageClass and backing store.
+          # This PVC-scoped ring patch applies on EVERY node that mounts the
+          # claim. The ring group is intended to be DGX-only: consumers must
+          # be DGX-pinned, since an unpinned CPU consumer would join the same
+          # peer group on Capstan. Cache-dir may share /mnt/jfs-cache with
+          # ordinary mounts; JuiceFS keeps cache blocks under each FS UUID.
+          # model-cache-ephemeral uses its own filesystem and cache group.
           - pvcSelector:
               matchName: model-cache
               matchStorageClassName: juicefs-sc
-            ceMountImage: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:6aaf22da-arm64@sha256:50848ee986438b756a842ce7f2250a42f1954159ff9d153181a646bd283bb5bf
+            ceMountImage: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:6aaf22da@sha256:6be0d28b164dd51fec49b9a36877dbc34e604fdfecc86d8c03a34c5a5abdeb19
             hostNetwork: true
             dnsPolicy: ClusterFirstWithHostNet
             # 2026-11-11 05:07Z: chronometer's juicefs/mount.juicefs was
@@ -285,7 +298,7 @@ apps:
               requests: {memory: 2Gi}
               limits: {memory: 6Gi}
             mountOptions:
-              - cache-dir=/mnt/pool/juicefs-ring
+              - cache-dir=/mnt/jfs-cache
               - cache-size=550000
               - prefetch=8
               - max-readahead=256M
@@ -304,6 +317,79 @@ apps:
               # crash-looped TensorFold (2026-11-08). 60s keeps parity with
               # the enterprise default while still bounding stuck peers.
               - remote-timeout=60s
+          # --- REBUILT cache tier ring (2026-11-19) ---
+          # model-cache-ephemeral-v2: the fresh juicefs-mc-cache volume
+          # (dedicated juicefs_cache DB, RSA-encrypted format). Its OWN cache
+          # group + port: a cache group must never mix two DIFFERENT JuiceFS
+          # filesystems, and the old juicefs-mc ring (:13910) stays live
+          # during the dual-run scream test (old 1104 lane vs new TF pair).
+          # FOUR nodes — astrolabe joins the ring for the first time
+          # (max sharding; operator call). Rename dance: this selector
+          # targets -v2 until old model-cache is torn down, then the PVC
+          # renames back to model-cache-ephemeral and this selector follows.
+          # Both ring mounts use the shared local cache root /mnt/jfs-cache.
+          # JuiceFS scopes local cache blocks by filesystem UUID; cache-group
+          # names independently control distributed peer sharing.
+          #
+          # SPLIT BY PVC NAME, NOT NODE SELECTOR: CSI v0.33.0 mountPodPatch
+          # matching is PVC-scoped in practice — nodeSelector/hostname
+          # selectors do NOT filter (known trap: matching patches merge, last
+          # mountOptions list wins, first non-empty image wins; the 1104 ring
+          # retrospective hit the same behavior). All consumers of these ring
+          # PVCs must therefore be DGX-pinned; a nodeSelector in this patch
+          # cannot constrain placement. All local cache paths stay under
+          # /mnt/jfs-cache, and capstan ring membership is not intended.
+          # The arch-split attempt produced hybrid mounts: amd64 options on
+          # DGX (ring silently lost) and the arm64 image on capstans (exec
+          # format crash).
+          #
+          # Patch 1 — the model cache volume: DGX ring member, gcache image
+          # (multi-arch index digest 6aaf22da, resolves per-node arch
+          # naturally), hostNetwork, passphrase env.
+          - pvcSelector:
+              matchName: model-cache-ephemeral-v2
+              matchStorageClassName: juicefs-cache-sc
+            ceMountImage: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:6aaf22da@sha256:6be0d28b164dd51fec49b9a36877dbc34e604fdfecc86d8c03a34c5a5abdeb19
+            hostNetwork: true
+            dnsPolicy: ClusterFirstWithHostNet
+            resources:
+              requests: {memory: 2Gi}
+              limits: {memory: 6Gi}
+            mountOptions:
+              - cache-dir=/mnt/jfs-cache
+              - cache-size=550000
+              - prefetch=8
+              - max-readahead=256M
+              - buffer-size=1G
+              - max-downloads=200
+              - cache-eviction=lru
+              - cache-group=dgx-model-cache-ephemeral
+              - group-listen=:13913
+              - group-advertise=auto-c7
+              - peer-range-read
+              - group-heartbeat=5s
+              - remote-timeout=60s
+          # RSA passphrase no longer injected per-mount here: the shared
+          # credential secret carries it via the documented 'envs' mechanism
+          # (juicefs-creds-cache key 'envs'), which applies to mount pods AND
+          # CSI Jobs (create/delete volume), not just mount pods.
+          # Patch 2 — mcp-staging: plain mount, NO custom image (CSI default
+          # is multi-arch upstream), NO ring membership. Name-scoped so it
+          # can never merge with the ring patch above.
+          - pvcSelector:
+              matchName: mcp-staging
+              matchStorageClassName: juicefs-cache-sc
+            mountOptions:
+              - cache-dir=/mnt/jfs-cache
+              - cache-size=102400
+              - prefetch=8
+              - max-readahead=256M
+              - buffer-size=1G
+              - max-downloads=200
+              - cache-eviction=lru
+          # (Rename dance: when model-cache-ephemeral-v2 renames back to
+          # model-cache-ephemeral after old-model-cache teardown, patch 1's
+          # matchName follows.)
   - name: csi-snapshotter
     namespace: kube-system
   - name: juicefs-platform
@@ -323,17 +409,17 @@ apps:
       env:
         - name: VALUES_FILE
           value: garage-values.yaml
-        - name: HELM_VALUES
-          value: |
-            garage:
-              metadataAutoSnapshotInterval: "2 hours"
-              metadataSnapshotsDir: "/snapshots"
-            persistence:
-              meta:
-                storageClass: "host-local-path-nvme-sticky"
-            extraVolumeMounts:
-              - name: snapshots
-                mountPath: /snapshots
+        # NOTE on rollout behavior: updateStrategy stays the chart default
+        # (RollingUpdate). A previous attempt pinned OnDelete via this patch,
+        # but the live STS carries a rollingUpdate:{partition:0} block from
+        # its creation — adding /spec/updateStrategy type:OnDelete left that
+        # block in place and the API rejected the apply (rollingUpdate only
+        # allowed with RollingUpdate). RollingUpdate is fine here anyway:
+        # StatefulSet rolls pods one at a time (highest ordinal first) with a
+        # readiness gate between, so a chart bump + sync upgrades garage
+        # pod-by-pod automatically and safely.
+        # The CMP consumes a single ARGOCD_ENV_KUSTOMIZE_PATCH, so this also
+        # carries the snapshots VCT patch.
         - name: KUSTOMIZE_PATCH
           value: |
             - op: add
@@ -353,30 +439,50 @@ apps:
                   resources:
                     requests:
                       storage: "300Gi"
-            # 2026-11-12: LMDB compaction init container (RISK-0046). The chart
-            # (pinned ref) has no extraInitContainers value, so it is injected
-            # here instead. Fail-open gates: bloat ratio 2x, snapshot age
-            # 5min..6h, >=2 ready peers each serving tokenless /health 200 —
-            # any doubt -> no swap, garage boots on its existing DB.
-            # DRY_RUN=1 until the first real swap is verified; then flip to
-            # "0". Image built from generator/compactor-image (nix-build),
-            # push: ghcr.io/projectinitiative/garage-lmdb-compactor:latest
-            - op: add
-              path: /spec/template/spec/initContainers/-
-              value:
-                name: lmdb-compactor
-                image: ghcr.io/projectinitiative/garage-lmdb-compactor:latest
-                imagePullPolicy: IfNotPresent
-                env:
-                  - name: DRY_RUN
-                    value: "1"
-                volumeMounts:
-                  - name: meta
-                    mountPath: /mnt/meta
-                  - name: snapshots
-                    mountPath: /snapshots
+        - name: HELM_VALUES
+          value: |
+            garage:
+              metadataAutoSnapshotInterval: "2 hours"
+              metadataSnapshotsDir: "/snapshots"
+            persistence:
+              meta:
+                storageClass: "host-local-path-nvme-sticky"
+            extraVolumeMounts:
+              - name: snapshots
+                mountPath: /snapshots
+# 2026-11-12: snapshots VCT patch merged into the KUSTOMIZE_PATCH above
+# (the CMP consumes a single KUSTOMIZE_PATCH env); updateStrategy OnDelete
+# added for the v2.6.0 manual rollout.
+# DISABLED 2026-11-12: compactor image is a PRIVATE ghcr package
+# (anonymous pull = 403 DENIED) — garage-2 cannot pull it on a node without a
+# content cache. Re-enable only after adding an imagePullSecret (read:packages
+# PAT) or making the package public.
+#             # 2026-11-12: LMDB compaction init container (RISK-0046). The chart
+#             # (pinned ref) has no extraInitContainers value, so it is injected
+#             # here instead. Fail-open gates: bloat ratio 2x, snapshot age
+#             # 5min..6h, >=2 ready peers each serving tokenless /health 200 —
+#             # any doubt -> no swap, garage boots on its existing DB.
+#             # DRY_RUN=1 until the first real swap is verified; then flip to
+#             # "0". Image built from generator/compactor-image (nix-build),
+#             # push: ghcr.io/projectinitiative/garage-lmdb-compactor:latest
+#             - op: add
+#               path: /spec/template/spec/initContainers/-
+#               value:
+#                 name: lmdb-compactor
+#                 image: ghcr.io/projectinitiative/garage-lmdb-compactor:latest
+#                 imagePullPolicy: IfNotPresent
+#                 env:
+#                   - name: DRY_RUN
+#                     value: "1"
+#                 volumeMounts:
+#                   - name: meta
+#                     mountPath: /mnt/meta
+#                   - name: snapshots
+#                     mountPath: /snapshots
+# NOTE (merge 2026-12): the feat branch originally re-enabled this init
+# container (HEAD side of the conflict); it stays DISABLED per the
+# ghcr pull-failure note above until an imagePullSecret exists.
   - name: garage-migrate
-    namespace: garage-migrate
     plugin:
       name: kustomized-git-helm-v1.0
       env:
@@ -433,6 +539,18 @@ apps:
           annotationSelector: tailscale.com/proxy-group=ingress-proxy
   - name: docker-registry
     namespace: registry
+    patches:
+      - patch: |-
+          - op: replace
+            path: /metadata/annotations/tailscale.com~1proxy-group
+            value: mc-ingress-proxy
+        target:
+          annotationSelector: tailscale.com/proxy-group=ingress-proxy
+  # Zot OCI registry (staged — see apps/base/zot/config/README.md).
+  # The tailscale-lb Service follows the same proxy-group rewrite pattern
+  # as docker-registry/temp-egress-mc.
+  - name: zot
+    namespace: zot
     patches:
       - patch: |-
           - op: replace
@@ -511,7 +629,7 @@ apps:
   # argo-lite dev container (argo VM replacement). Tailscale LB placeholder
   # renamed to argo-lite-lb-mc; ssh only.
   - name: argo-lite
-    namespace: argo
+    namespace: argo-lite
     patches:
       - patch: |-
           - op: replace
@@ -556,17 +674,51 @@ apps:
   # Observe-only and does not own the shared llm-test Namespace.
   - name: ai-proxy
     namespace: llm-test
-  - name: flare-glm53
-    namespace: llm-test
-  - name: tensorfold-deepseek-v41
-    namespace: llm-test
-  - name: glm53-flash-spark-1104
-    namespace: llm-test
   - name: memguard-dgx
     namespace: llm-test
   - name: conductor
     namespace: llm-test
   - name: conductor-workloads
+    namespace: llm-test
+
+  # Messaging/function substrate for the systemone distillation pipeline
+  # (OQ-0056). Pin NATS and the Fission controller plane to the capstan
+  # pool — the Sparks are reserved for LLM serving (dgx-spark-workload-policy).
+  - name: nats
+    namespace: nats
+    # NOTE: cluster helm_values REPLACE the catalog values (generator
+    # behavior), so this carries the full merged set: catalog base +
+    # capstan-pool affinity.
+    helm_values: |
+      config:
+        cluster:
+          enabled: false
+        jetstream:
+          enabled: true
+          fileStore:
+            enabled: true
+            pvc:
+              enabled: true
+              size: 20Gi
+              storageClassName: local-path
+      nats:
+        resources:
+          requests:
+            cpu: 250m
+            memory: 512Mi
+          limits:
+            memory: 2Gi
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: [capstan1, capstan2, capstan3]
+  - name: fission
+    namespace: fission
+  - name: campfire-kimi-k31
     namespace: llm-test
 
   # Hermes is intentionally disabled until its PostgreSQL/JuiceFS storage

@@ -1,0 +1,8 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Retired Campfire workload. Keep project scaffolding and the separately
+# retained legacy claim; the active llm-test model PVC and Jobs are removed.
+resources:
+  - namespace.yaml
+  - priorityclass.yaml
+  - legacy-pvc.yaml

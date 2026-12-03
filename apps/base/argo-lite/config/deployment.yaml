@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: argo-lite
-  namespace: argo
+  namespace: argo-lite
   labels:
     app: argo-lite
 spec:
@@ -21,6 +21,12 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
+      # x86_64 image + nodes are the intended home; the arm64 nodes (octant,
+      # sextant, chronometer — DGX Sparks + RockPi) are not tainted today, so
+      # pin explicitly via nodeSelector. Also avoids the node-octant registry
+      # gap (no insecure-mirror for the nodeport endpoint).
+      nodeSelector:
+        kubernetes.io/arch: amd64
       securityContext:
         # PVC files are owned by uid 1000 (kylepzak) — matches the image user
         # and the astrolabe-side FUSE mount ownership.
@@ -31,7 +37,11 @@ spec:
         # Dev container: sshd PID1 on :2222, baked home-manager terminal
         # profile (see dotfiles containers/argo-lite).
         - name: argo-lite
-          image: 172.16.1.50:31872/argo-lite:latest
+          # In-cluster registry DNS (not the NodePort 172.16.1.50:31872): node
+          # octant lacks the insecure-registry mirror config for the nodeport
+          # endpoint (TLS handshake timeout on pull); every node reaches the
+          # ClusterIP endpoint — proven by the gcache/tensorfold pods.
+          image: local-registry.registry.svc.cluster.local:5000/argo-lite:latest
           imagePullPolicy: Always
           ports:
             - name: ssh
@@ -46,6 +56,21 @@ spec:
           volumeMounts:
             - name: home
               mountPath: /home/kylepzak
+              # Mount the kylepzak/ subtree, not the FS root — the root is
+              # littered with JuiceFS internals (.config-as-file, .stats,
+              # .accesslog, .trash) that shadow the seeded HM config.
+              subPath: kylepzak
+            # Consumer of the shared emptyDir: HostToContainer picks up the
+            # FUSE mount the sidecar performs (Bidirectional is on the
+            # sidecar's own mount of the same volume).
+            - name: jfs-shared
+              mountPath: /mnt/jfsdev
+              mountPropagation: HostToContainer
+            # Stable sshd host key from OpenBao (VSS-synced secret). sshd
+            # refuses world/group-readable keys, so strict 0400.
+            - name: ssh-host-key
+              mountPath: /etc/ssh/host-key
+              readOnly: true
         # JuiceFS sidecar: mounts the juicefs-dev filesystem out-of-band (same
         # FS the dev node/laptop mount via FUSE), exposing a shared subtree to
         # both containers. Image matches the CSI mount pods (ce-v1.4.1) so
@@ -65,16 +90,16 @@ spec:
               set -e
               mkdir -p /mnt/jfsdev/dev
               chown 1000:100 /mnt/jfsdev/dev || true
-              exec juicefs mount \
-                "${METAURL}" /mnt/jfsdev \
-                --access-key "${ACCESS_KEY}" \
-                --secret-key "${SECRET_KEY}"
+              # S3 creds via env: juicefs 1.4.x dropped --access-key/--secret-key
+              # flags on `mount` (same pattern as the CSI mount pods).
+              exec juicefs mount "${METAURL}" /mnt/jfsdev
           env:
             - name: METAURL
               valueFrom:
                 secretKeyRef:
                   name: juicefs-dev-creds
                   key: metaurl
+            # JuiceFS reads S3 creds from the standard env names
             - name: ACCESS_KEY
               valueFrom:
                 secretKeyRef:
@@ -113,3 +138,10 @@ spec:
             claimName: argo-lite-home
         - name: jfs-shared
           emptyDir: {}
+        - name: ssh-host-key
+          secret:
+            secretName: argo-lite-ssh-host-key
+            items:
+              - key: key
+                path: ssh_host_ed25519_key
+            defaultMode: 0400

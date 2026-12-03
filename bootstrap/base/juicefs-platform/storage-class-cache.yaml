@@ -8,7 +8,10 @@ metadata:
   # `juicefs_cache` (same cnpg cluster) so the volumes are fully independent.
 provisioner: csi.juicefs.com
 allowVolumeExpansion: true
-reclaimPolicy: Retain
+# Delete: PVC deletion removes this claim's per-PVC subdirectory from the
+# shared juicefs-mc-cache filesystem via CSI DeleteVolume. Applies to newly
+# provisioned PVs only; existing PVs keep their original reclaim policy.
+reclaimPolicy: Delete
 volumeBindingMode: Immediate
 parameters:
   # Global secret in juicefs-platform (created alongside

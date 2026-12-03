@@ -1295,17 +1295,22 @@ spec:
     matchLabels:
       app: ai-proxy
 ---
+# Primary HTTPS (L7) entry for the gateway through the mc-ingress-proxy
+# ProxyGroup. The operator terminates TLS with an auto-provisioned Let's
+# Encrypt cert for ai.taildeab2.ts.net via Tailscale Serve in the proxy pods.
+# tailscale.com/http-endpoint keeps plain HTTP on port 80 alive alongside 443
+# (no auto-redirect), so legacy clients on http://ai.taildeab2.ts.net keep
+# working. Tailnet-private by default (no Funnel annotation).
+# Backend is a plain ClusterIP Service because the operator rejects Ingress
+# backends that are themselves Tailscale LB Services
+# (InvalidIngressBackend: 'rule with host ... ignored, unsupported').
 apiVersion: v1
 kind: Service
 metadata:
-  name: ai
+  name: ai-https-backend
   namespace: llm-test
-  annotations:
-    tailscale.com/hostname: "ai"
-    tailscale.com/proxy-group: mc-ingress-proxy
 spec:
-  type: LoadBalancer
-  loadBalancerClass: tailscale
+  type: ClusterIP
   selector:
     app: ai-proxy
   ports:
@@ -1313,6 +1318,34 @@ spec:
       protocol: TCP
       port: 80
       targetPort: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ai
+  namespace: llm-test
+  annotations:
+    tailscale.com/proxy-group: mc-ingress-proxy
+    tailscale.com/http-endpoint: "enabled"
+spec:
+  ingressClassName: tailscale
+  tls:
+    - hosts:
+        - ai
+  # rule.host must be the full MagicDNS FQDN: the PG reconciler passes the
+  # resolved dnsName as tlsHost and silently drops rules whose host doesn't
+  # match it (InvalidIngressBackend 'rule ... ignored, unsupported').
+  rules:
+    - host: ai.taildeab2.ts.net
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ai-https-backend
+                port:
+                  name: http
 ---
 # Direct node-style Tailscale entry (no proxy-group annotation). Keep the `ai`
 # ingress-proxy endpoint above as the primary API; this is an optional direct
@@ -1806,6 +1839,13 @@ spec:
         app: gate-inspector
         role: ai-platform-tooling
     spec:
+      # This CPU-only viewer stores redacted decisions on the model-cache PVC.
+      # That PVC's ring patch is PVC-scoped; an unpinned consumer on Capstan
+      # puts its cache under /mnt/pool (bcachefs). Keep the consumer on DGX,
+      # where the model-cache ring belongs.
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
       securityContext:
         seccompProfile:
           type: RuntimeDefault
