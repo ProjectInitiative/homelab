@@ -1,0 +1,46 @@
+# Conductor registration for the GLM-5.3-Flash tessera TP=2 lane.
+# Registered STANDBY at priority 70 (below 1104's 90 and 1104-b's 80): it
+# never preempts the production lanes; promote to Resident via SSA
+# (ops-intent field manager) only after the manual smoke passes.
+# desiredState is RUNTIME-ONLY (operator policy 2026-11-11): never in Git.
+# Startup grace is generous: first load compiles kernels into the shared
+# kernel cache; later starts are warm.
+apiVersion: conductor.projectinitiative.io/v1alpha1
+kind: ManagedWorkload
+metadata:
+  name: glm53-flash-tessera
+  namespace: llm-test
+  labels:
+    lane: glm53-flash-tessera
+spec:
+  poolRef: dgx-spark
+  priority: 70
+  driver:
+    type: DeploymentSet
+    deploymentSet:
+      recoveryPolicy: RecreateTogether
+      startupGracePeriod: 90m
+      placement:
+        mode: bestRoute
+      members:
+        - name: glm53-flash-tessera-worker
+          role: worker
+          startOrder: 10
+          stopOrder: 20
+          replicas: 1
+          readyGate: ContainersRunning
+        - name: glm53-flash-tessera-head
+          role: head
+          startOrder: 20
+          stopOrder: 10
+          replicas: 1
+          readyGate: DeploymentAvailable
+  qualification:
+    serviceName: dgx-spark-backend
+    path: /health
+    port: 8000
+    timeout: 60m
+  routing:
+    serviceName: dgx-spark-backend
+    selector:
+      serving.homelab.io/alias: dgx-spark
