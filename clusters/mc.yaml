@@ -479,6 +479,9 @@ apps:
 #                     mountPath: /mnt/meta
 #                   - name: snapshots
 #                     mountPath: /snapshots
+# NOTE (merge 2026-12): the feat branch originally re-enabled this init
+# container (HEAD side of the conflict); it stays DISABLED per the
+# ghcr pull-failure note above until an imagePullSecret exists.
   - name: garage-migrate
     plugin:
       name: kustomized-git-helm-v1.0
