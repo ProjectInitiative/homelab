@@ -14,6 +14,9 @@
 # K2-leak guard, per-file sha256; writes
 # /models/.glm53-flash-tessera-download-complete.json on success.
 # Resumable: interrupted files stay as .part and re-run continues.
+# Pinned to chronometer (dgx-spark-dedicated toleration) — the capstans are
+# tainted (disk-pressure) or CPU-exhausted; do not remove the pin while
+# that holds.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -36,6 +39,10 @@ spec:
     spec:
       restartPolicy: OnFailure
       automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: chronometer
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
       containers:
         - name: puller
           image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708

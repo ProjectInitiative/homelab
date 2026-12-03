@@ -15,6 +15,11 @@
 #   experts K4 43 files / 145.6 GiB, dense 48 files / 7.6 GiB,
 #   index-slices tp1..tp4 / 1.9 GiB, manifests x8, hashes/*.
 #
+# PLACEMENT: pinned to chronometer with the dgx-spark-dedicated toleration
+# (house pattern glm53-exlr8-k4/flare): the capstans are tainted (disk-
+# pressure) or CPU-exhausted, and chronometer already mounts the
+# model-cache-ephemeral-v2 ring. No GPU claim.
+#
 # suspend: true — GitOps renders the Job, an operator un-suspends it (README
 # runbook). Runs on ANY puller-capable node (no GPU claim); RWX target.
 apiVersion: batch/v1
@@ -39,6 +44,10 @@ spec:
     spec:
       restartPolicy: OnFailure
       automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: chronometer
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
       containers:
         - name: puller
           image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
