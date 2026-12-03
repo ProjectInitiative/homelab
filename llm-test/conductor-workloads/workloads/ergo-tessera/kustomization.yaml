@@ -3,8 +3,9 @@ kind: Kustomization
 
 # ergo-tessera — STAGED prep lane for Amazon Ergo on the tessera engine.
 # Pull + compile plumbing only: no serving manifests, no ManagedWorkload yet.
-# See README.md for the activation gate (quant not released as of 2026-12-01).
+# Release exists now (kindlingai/amazon-ergo-exlr8-k2-k3-k4 @ b80b78b0,
+# 2026-12-03) but is PRE-RELEASE (not post-quant tuned) — re-pin when the
+# tuned update lands. See README.md for the activation gate.
 
 resources:
   - 05-model-pull.yaml
-  - 10-kernel-cache-warm.yaml

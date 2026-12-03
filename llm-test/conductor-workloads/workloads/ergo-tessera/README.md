@@ -1,102 +1,78 @@
 # ergo-tessera — staged prep lane for Amazon Ergo on the tessera engine
 
-**Status: PLUMBING ONLY — DO NOT ACTIVATE.** Amazon's Ergo exlr8 quant does not
-exist yet (campfire job [`ergo-mul1`](https://campfire.kindlingai.dev/jobs/ergo-mul1)
-is still encoding; the release lands on Hugging Face once encoding completes).
-Everything in this directory is the download + compile plumbing, deliberately
-shaped after `glm53-exlr8-k4`: when the weights land, activation is a pin swap
-plus un-suspending two Jobs — no new design work.
+**Status: PLUMBING STAGED — pull Job suspended in Git.** The release landed
+2026-12-03 (`kindlingai/amazon-ergo-exlr8-k2-k3-k4 @ b80b78b0`) and tessera
+upstream support is merged (model #1619, non-gated exlr8 experts #1660,
+host-streamed embeddings #1728). The pull is deliberately operator-triggered
+to coordinate tier headroom.
 
-## Why this engine lane is different
+## Sizing — the one thing to internalize before pulling
 
-Tessera (Kindling AI's `tesserax`) **compiles an engine per model per GPU**: at
-load it lowers the model graph into a plan of kernel launches and JIT-compiles
-CUDA kernels (NVRTC + ptxas) for the exact (model, arch, TP) shape. Two
-consequences the plumbing must respect:
+Ergo is 64 layers: L0 dense, L1–L63 MoE (256 routed experts top-8 sigmoid +
+1 shared expert per layer). Verified from the actual files (2 projections
+up+down per expert):
 
-1. **Weights + compile are separable steps.** The weights pull (05) can run
-   the moment the release lands; the kernel compile/warm (10) additionally
-   needs a real GB10 GPU and produces a reusable artifact.
-2. **The compiled kernel cache is durable state.** `TESSERA_KERNEL_CACHE`
-   persists compiled plans; without a shared cache every serving pod
-   recompiles on start (slow, and big trellis kernels are known to be
-   ptxas-heavy). This lane provisions the shared cache PVC now so the future
-   serving manifests just mount it.
+| Width | Bits/w | Routed experts | Shared expert | Complete download |
+|---|---|---|---|---|
+| K2 | 2.0 | 252 GiB | **K4 only** (in k4 files) | 252 + 508 = 760 GiB |
+| K3 | 3.0 | 381 GiB | **K4 only** | 381 + 508 = 889 GiB |
+| K4 | 4.0 | 504 GiB | included | **508 GiB — self-contained** |
 
-## Immutable pins (placeholders until release)
+The shipped k2/k3 manifests still pin shared@K4, so **K4-only is the smallest
+complete set** — that is what the staged pull fetches (508 GiB experts +
+31.8 GiB BF16 dense + 1.7 GiB DSpark drafter ≈ **545 GiB disk**).
+
+**Disk ≠ residency.** At TP4/EP each rank holds ~127 GiB routed experts +
+~8 GiB dense ≈ **135 GiB — just over the 128 GB box**. Tessera handles this
+with `--allow-weight-streaming` (pages expert weights; its OverBudget error
+names the flag) — this is presumably how upstream targets "four sparks (or
+three!)". A custom mixed-width manifest (K2 routed → ~80 GiB/rank) is the
+fallback; the resumable puller can layer k2/k3 expert files in later without
+re-pulling anything.
+
+## Immutable pins
 
 | Item | Pin |
 |---|---|
-| Checkpoint | `ETSERAO_REPO @ ETSERAO_REV` — **sentinel placeholder**, fill from the campfire job page |
-| Engine | `tesserax` v0.4.18 (crates.io `tessera-engine` 0.4.18) — pin an image digest before any run |
-| Kernel cache | PVC `tessera-kernel-cache` (JuiceFS RWX, 40 Gi) |
-| API shape (future) | OpenAI-compatible; tessera `serve --port` (default 8080; house convention is 8000) |
+| Checkpoint | `kindlingai/amazon-ergo-exlr8-k2-k3-k4 @ b80b78b09a996972c7fe2a2900161cc4e1a27d84` (2026-12-03) |
+| Status | **PRE-RELEASE** — README: "not post-quant tuned... pushing an update in the next few days". A tuned re-encode forces a re-pull; re-pin here + flash lane unchanged |
+| Profile | K4 expert files (incl. shared) + dense + drafter + manifests + hashes ≈ 545 GiB |
+| Engine | tessera @ `0e3a9991` (pulled 2026-12-03); `ergo` arch auto-load; no ergo recipe dir yet — `--model hf:` path until one lands |
+| Target | `model-cache-ephemeral-v2` (3 TiB encrypted tier; shares with flash pull 167 GiB + 1104-b lane) |
 
 ## Files
 
-- `05-model-pull.yaml` — suspended-in-Git Job, generic `model-cache-puller`
-  pulling the exlr8 checkpoint onto the shared `model-cache` PVC: manifests,
-  dense, TP4 index slices, all K4 experts, hash files. Resumable `.part`
-  semantics. The receipt check fails fast (exit 78) while the pin is still the
-  `ETSERAO_*` placeholder, so nobody can accidentally "run" it before the
-  release exists. Verification: metadata present, manifest width sanity, and
-  every downloaded file checked against its `hashes/*.sha256`.
-- `10-kernel-cache-warm.yaml` — suspended-in-Git Job + `tessera-kernel-cache`
-  PVC. Runs on a DGX Spark with a GPU: `tesserax check-kernels` (offline
-  compile of every planned kernel for the arch; catches ptxas failures early),
-  then one tiny `serve` load (`--layers 1`, 8k context) purely to drive
-  lowering + calibration, writing the warm cache. Gates: weights receipt and
-  a real `GB10` device.
-- `kustomization.yaml` — renders both Jobs + the PVC only. **No serving
-  manifests, no ManagedWorkload** until the quant is verified end-to-end by
-  hand (see Deferred).
+- `05-model-pull.yaml` — suspended Job, `model-cache-puller:v7`, chronometer
+  + dgx toleration (house pattern), resumable. Receipt gates: metadata,
+  drafter present, k4-manifest width sanity, **63 K4 + 63 index files, zero
+  K2/K3 leak**, `hashes/*.sha256` over everything downloaded. Receipt:
+  `/models/.ergo-tessera-download-complete.json`.
+- `10-kernel-cache-warm.yaml` — suspended warm Job + `tessera-kernel-cache`
+  PVC. **Needs rework for Ergo**: written pre-release with the
+  `check-kernels` + tiny-serve pattern and a placeholder image pin; update
+  the `--model` pin, add `--allow-weight-streaming`, and confirm the ptxas
+  budget for 64-layer/256-expert graphs before first run.
 
-## Activation runbook (once the release lands)
+## Runbook
 
-1. Fill the pin: replace `ETSERAO_REPO` / `ETSERAO_REV` in both Jobs from the
-   release the campfire job page links (watch for the file naming: mul1
-   codebook at K2/K3/K4 widths; decide the width profile before un-suspending
-   — K4-only is the safest first profile, mirroring glm53-exlr8-k4).
-2. Size reality check: Ergo is a 1.1T-param MoE (55B active). Confirm the
-   chosen width profile's TP4 slice actually fits 4×128 GB unified memory
-   before pulling 1 TiB-class weights into a 3 TiB shared PVC — coordinate
-   with the tensorfold-v14 snapshot retention note.
-3. Build/pin the tessera image digest (see Image, below) and set it in
-   `10-kernel-cache-warm.yaml`.
-4. Un-suspend the pull (single line):
+1. Check tier headroom (flash pull 167 GiB + ergo 545 GiB + 1104-b lane
+   against 3 TiB):
+
+```bash
+kubectl -n llm-test exec deploy/tensorfold-v14-gcache-mount-probe-0-0 -- df -h /models 2>/dev/null || kubectl df
+```
+
+2. Un-suspend the pull (single line):
 
 ```bash
 kubectl -n llm-test patch job ergo-tessera-cache-pull-v1 --type=merge -p '{"spec":{"suspend":false}}'
 ```
 
-5. When the pull receipt appears, un-suspend the warm job (needs a free spark
-   GPU; the dgx-spark pool is Conductor-managed — coordinate with residency):
-
-```bash
-kubectl -n llm-test patch job ergo-tessera-kernel-warm-v1 --type=merge -p '{"spec":{"suspend":false}}'
-```
-
-6. Serving manifests + ManagedWorkload come later, as a separate PR, once the
-   upstream ergo recipe exists (recipes land in `examples/recipes/` +
-   the Supported Models table in the tessera README) and a manual smoke on a
-   spark node passes. Expected shape: TP4 DeploymentSet (worker×3 start-order
-   10, head start-order 20) on `poolRef: dgx-spark`, qualification on
-   `/v1/models`, kernel-cache + model-cache mounted.
-
-## Image
-
-The warm Job needs a `tesserax` image for linux/arm64 (GB10). Upstream ships an
-installer script (`curl -LsSf https://tessera.kindlingai.dev/install | sh`) and
-the repo is 100% Rust. Build one the same way `campfire-exlr8-quant-arm64-build.yaml`
-builds its launcher image — installer URL pinned and SHA-256-verified in the
-Dockerfile, pushed to the in-cluster registry, digest-pinned here. Until that
-digest exists, the Job's `image:` digest is a placeholder and the Job stays
-suspended; both placeholders (checkpoint + image) are covered by the gate in
-`05-model-pull.yaml` and the `@sha256:TESSERA_IMAGE_DIGEST` sentinel.
+3. ~2.3h at the 62.5 MB/s WAN cap. Completion valid only when the Job is
+   Complete and the log reports verified hashes + 63 K4 experts + ~545 GiB.
+4. Then: tessera image build (BuildKit, `ergo-tessera` pattern) → kernel
+   warm (reworked Job) → TP4 smoke with `--allow-weight-streaming`.
 
 ## CI
 
-This directory renders under the per-workload validation gate
-(`.github/workflows/validate-conductor-workloads.yaml`): kustomize build +
-kubeconform per workload dir, so a malformed manifest here can never freeze
-the whole conductor-workloads app.
+Renders under the per-workload validation gate (kustomize + kubeconform).
