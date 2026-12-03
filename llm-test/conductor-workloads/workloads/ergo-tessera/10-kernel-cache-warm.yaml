@@ -1,0 +1,146 @@
+# Tessera kernel-compile / cache-warm for the ergo lane — the "compile" step.
+#
+# Tessera is an engine-to-build-engines: at load it lowers the model graph to a
+# plan of kernel launches and JIT-compiles CUDA kernels (NVRTC + ptxas) for the
+# exact (model, GPU arch, TP) shape. That compile is expensive (upstream
+# issues note ptxas OOMs on big trellis kernels) and its product is cached in
+# TESSERA_KERNEL_CACHE. This Job warms that cache ONCE on a real DGX Spark GPU
+# so the serving pods later start from warm plans instead of compiling for an
+# hour on every Reschedule/recreate.
+#
+# It needs the weights (the 05-model-pull receipt) and a real GB10 GPU. Both
+# are gated below; until the quant exists and the cache PVC is provisioned the
+# Job is suspended in Git (Argo never starts it).
+#
+# Kernel cache layout: /kernels is a dedicated RWX claim so ANY future ergo
+# serving pod on any spark node can mount the same warm cache. If the cluster
+# later prefers a hostPath cache, change the volume here and in serving.
+#
+# Binary source: the upstream install script pinned by SHA-256, same pattern as
+# the campfire exlr8-quant image. Bump TESSERA_VERSION + sha256 together.
+#
+# Manual trigger (Job is suspend: true in Git; Argo syncs it suspended):
+#   kubectl -n llm-test patch job ergo-tessera-kernel-warm-v1 --type=merge -p '{"spec":{"suspend":false}}'
+#   kubectl -n llm-test logs -f job/ergo-tessera-kernel-warm-v1
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tessera-kernel-cache
+  namespace: llm-test
+  labels: {lane: ergo-tessera}
+spec:
+  accessModes: [ReadWriteMany]
+  resources:
+    requests:
+      storage: 40Gi
+  storageClassName: juicefs-rwx   # same RWX fabric as model-cache
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-tessera-kernel-warm-v1
+  namespace: llm-test
+  labels:
+    app: ergo-tessera-kernel-warm
+    lane: ergo-tessera
+    purpose: kernel-cache-warm
+spec:
+  suspend: true
+  ttlSecondsAfterFinished: 604800
+  backoffLimit: 2
+  activeDeadlineSeconds: 21600
+  template:
+    metadata:
+      labels:
+        app: ergo-tessera-kernel-warm
+        lane: ergo-tessera
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      nodeSelector:
+        gpu: dgx-spark
+        gpu-vendor: nvidia
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      initContainers:
+        # Gate 1: weights present and verified (receipt from 05-model-pull).
+        - name: wait-weights
+          image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              marker=/models/.ergo-tessera-download-complete.json
+              for i in $(seq 1 720); do
+                [ -s "$marker" ] && { echo "weights ready: $(cat "$marker" | head -c 300)…"; exit 0; }
+                sleep 30
+              done
+              echo "ergo weights receipt never appeared at $marker" >&2
+              exit 1
+          volumeMounts:
+            - {name: models, mountPath: /models}
+        # Gate 2: GPU actually claims an allocation (keeps the Job off CPU-only
+        # spark nodes that still carry the gpu label during maintenance).
+        - name: gpu-gate
+          image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
+          command: ["/bin/bash", "-ec"]
+          args: ["nvidia-smi -L | grep -q 'GB10' && nvidia-smi -L"]
+          resources:
+            limits: {nvidia.com/gpu: 1}
+          volumeMounts: []
+      containers:
+        - name: tesserax
+          image: registry.taildeab2.ts.net/homelab/tessera-cli:v0.4.18@sha256:TESSERA_IMAGE_DIGEST
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            - {name: HF_HUB_OFFLINE, value: "1"}
+            - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+            # Offline-proofing: refuse to silently fall back to a slow path.
+            - {name: TESSERA_PROFILE, value: "0"}
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              # Same pull receipt the serving lane will gate on.
+              test -s /models/.ergo-tessera-download-complete.json
+              # Offline compile of every planned kernel for this arch — no model
+              # load needed for check-kernels; catches ptxas OOM/compile errors
+              # early, before the (much longer) plan+calibrate pass.
+              tesserax check-kernels --json | tee /kernels/check-kernels.json
+              # Warm: load the recipe once with a tiny window; the engine lowers,
+              # compiles and calibrates plans and writes them to TESSERA_KERNEL_CACHE.
+              # Swap --recipe for the ergo recipe name once tessera ships it
+              # (recipe dir name lands in examples/recipes/ + the Supported Models
+              # table); the serve flags mirror the future serving manifest.
+              tesserax \
+                --model hf:ETSERAO_REPO@ETSERAO_REV \
+                --max-model-len 8192 --slots 1 --layers 1 \
+                serve --host 127.0.0.1 --port 18080 --port-file /tmp/port &
+              tpid=$!
+              # First successful /v1/models response == plans are compiled+loaded.
+              ok=0
+              for i in $(seq 1 240); do
+                if curl -fsS "http://127.0.0.1:$(cat /tmp/port 2>/dev/null || echo 18080)/v1/models" >/dev/null 2>&1; then ok=1; break; fi
+                sleep 10
+              done
+              kill "$tpid" 2>/dev/null || true
+              [ "$ok" = 1 ] || { echo "tessera serve never became healthy; kernel cache not warm" >&2; exit 1; }
+              files=$(find /kernels -type f | wc -l)
+              [ "$files" -gt 0 ] || { echo "TESSERA_KERNEL_CACHE is empty after warm" >&2; exit 1; }
+              du -sh /kernels
+              echo "kernel cache warm: $files files"
+          resources:
+            requests: {cpu: "4", memory: 24Gi}
+            limits: {nvidia.com/gpu: 1}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: kernels, mountPath: /kernels}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: model-cache
+        - name: kernels
+          persistentVolumeClaim:
+            claimName: tessera-kernel-cache

@@ -1,0 +1,176 @@
+# Amazon Ergo exlr8 cache preload (tessera engine lane) — generic puller,
+# staged, resumable. PATTERN: glm53-flash-tessera/05-model-pull.yaml.
+#
+# TARGET: the NEW encrypted cache tier model-cache-ephemeral-v2
+# (juicefs-cache-sc, dgx-model-cache-ephemeral ring). The flash tessera pull
+# (167 GiB) shares this tier; check tier headroom before un-suspending.
+#
+# PROFILE: all-K4 expert files + dense + drafter + manifests + hashes
+# (~545 GiB). WHY K4-ONLY IS THE SMALLEST COMPLETE SET: the shared expert
+# (1 per MoE layer) is only stored in the k4 files — the shipped k2/k3
+# manifests still pin shared@K4, so a K2- or K3-only download is NOT
+# self-contained. Verified: k4 file = 2 projections (up+down) at 4 bits/w
+# incl. shared (~8.06 GiB/layer); k2/k3 files carry routed experts only.
+#
+# DISK vs MEMORY: 545 GiB is disk, not residency. At TP4/EP each rank holds
+# ~127 GiB routed experts + ~8 GiB dense share ≈ 135 GiB — just over the
+# 128 GB box, which is why the engine ships --allow-weight-streaming (pages
+# experts; its OverBudget error names the flag) and upstream targets
+# "four sparks (or three!)". A custom mixed-width manifest (e.g. K2 routed,
+# ~80 GiB/rank) is the fallback; this pull is K4-only, k2/k3 layerable later
+# via the include filter (resumable) if a mixed profile is wanted.
+#
+# RELEASE (verified 2026-12-03 via HF API + README):
+#   kindlingai/amazon-ergo-exlr8-k2-k3-k4 @ b80b78b09a996972c7fe2a2900161cc4e1a27d84
+#   (2026-12-03, PRE-RELEASE — not post-quant tuned; re-pin when the tuned
+#   update lands, see README.md). 63 MoE layers x 256 routed experts
+#   (top-8 sigmoid) + 1 shared expert/layer (K3/K4), 64 layers total
+#   (L0 dense), mul1 codebook, DSpark drafter (qwen3 5-layer, in drafter/),
+#   no index-slices dir (engine slices at load). Tessera upstream support:
+#   #1619 (model), #1660 (exlr8 2-projection non-gated experts), #1728
+#   (host-streamed untied embeddings).
+#
+# suspend: true — GitOps renders the Job, an operator un-suspends it (README
+# runbook). Pinned to chronometer with the dgx-spark-dedicated toleration
+# (house pattern): capstans are tainted or CPU-exhausted. No GPU claim.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-tessera-cache-pull-v1
+  namespace: llm-test
+  labels:
+    app: ergo-tessera-cache-pull
+    lane: ergo-tessera
+    purpose: model-cache-preload
+spec:
+  suspend: true
+  ttlSecondsAfterFinished: 604800
+  backoffLimit: 2147483647
+  activeDeadlineSeconds: 172800
+  template:
+    metadata:
+      labels:
+        app: ergo-tessera-cache-pull
+        lane: ergo-tessera
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: chronometer
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: puller
+          image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            # 62.5 MB/s cap — same as flash pull; 545 GiB at this rate is
+            # ~2.5h, well inside the 48h deadline.
+            - {name: RATE, value: "62500000"}
+            - {name: MAX_FILE_WORKERS, value: "6"}
+            - {name: MAX_REPO_WORKERS, value: "1"}
+            - {name: PROGRESS_INTERVAL, value: "30"}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - {name: RECEIPT_PATH, value: /models/.ergo-tessera-pull-receipt.json}
+            - name: PULL_MODELS
+              value: >-
+                kindlingai/amazon-ergo-exlr8-k2-k3-k4@b80b78b09a996972c7fe2a2900161cc4e1a27d84#config.json|generation_config.json|tokenizer*.json|chat_template.jinja|manifests/*|dense/*|drafter/*|experts/*.index.safetensors|experts/*.k4.safetensors|hashes/*
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: huggingface
+                  key: HF_TOKEN
+                  optional: true
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              repo=kindlingai/amazon-ergo-exlr8-k2-k3-k4
+              rev=b80b78b09a996972c7fe2a2900161cc4e1a27d84
+              marker=/models/.ergo-tessera-download-complete.json
+              snap=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/$rev
+              rm -f "$marker"
+              python3 /opt/puller/puller.py
+              python3 - "$snap" "$repo" "$rev" "$marker" <<'PY'
+              import hashlib, json, pathlib, sys
+              root, repo, rev = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+              marker = pathlib.Path(sys.argv[4])
+
+              # 1. metadata present
+              required = ["config.json", "tokenizer.json", "tokenizer_config.json",
+                          "chat_template.jinja", "generation_config.json"]
+              missing = [n for n in required if not (root / n).is_file()]
+              if missing:
+                  raise SystemExit(f"missing metadata: {missing}")
+
+              # 2. drafter present (DSpark speculative decoder is part of the
+              #    serving story; a pull without it would need a re-pull)
+              if not (root / "drafter/config.json").is_file() or not list(root.glob("drafter/dense/*.safetensors")):
+                  raise SystemExit("drafter/ incomplete")
+
+              # 3. manifest sanity: k4 manifest parses, routed width == K4,
+              #    shared expert K4 (README documents shared always-K4)
+              mpath = root / "manifests/exlr8-manifest-k4.json"
+              if not mpath.is_file():
+                  raise SystemExit("missing manifests/exlr8-manifest-k4.json")
+              manifest = json.loads(mpath.read_text())
+              widths = set()
+              def collect(node):
+                  if isinstance(node, dict):
+                      for v in node.values(): collect(v)
+                  elif isinstance(node, list):
+                      for v in node: collect(v)
+                  elif isinstance(node, int) and not isinstance(node, bool) and node in (2, 3, 4):
+                      widths.add(node)
+              collect(manifest)
+              if 4 not in widths or widths - {3, 4}:
+                  raise SystemExit(f"k4 manifest width set unexpected: {sorted(widths)}")
+
+              # 4. file-set checks: 63 K4 expert files (L1-L63), zero K2 leak
+              any_k4 = list(root.glob("experts/*.k4.safetensors"))
+              any_idx = list(root.glob("experts/*.index.safetensors"))
+              if len(any_k4) < 63 or len(any_idx) < 63:
+                  raise SystemExit(f"expert file set incomplete: {len(any_k4)} k4, {len(any_idx)} index")
+              if list(root.glob("experts/*.k2.safetensors")) or list(root.glob("experts/*.k3.safetensors")):
+                  raise SystemExit("K2/K3 file present; include filter leaked (expected K4-only)")
+
+              # 5. verify every downloaded file against hashes/*.sha256
+              hashes = sorted(root.rglob("hashes/*.sha256"))
+              if not hashes:
+                  raise SystemExit("no hash files downloaded")
+              verified = 0
+              for h in hashes:
+                  rel = h.relative_to(root / "hashes")
+                  target = root / rel.with_suffix("")  # strip .sha256
+                  if not target.is_file():
+                      continue  # hash for a file outside our filter (e.g. K2/K3)
+                  want = h.read_text().split()[0]
+                  got = hashlib.sha256(target.read_bytes()).hexdigest()
+                  if got != want:
+                      raise SystemExit(f"hash mismatch: {rel}")
+                  verified += 1
+              total = sum(f.stat().st_size for f in root.rglob("*") if f.is_file())
+              receipt = {
+                  "checkpoint": repo,
+                  "revision": rev,
+                  "profile": "k4-experts + shared-k4 + dense + drafter + manifests + hashes (no k2, no k3 experts)",
+                  "manifests": sorted(p.name for p in (root / "manifests").glob("*.json")),
+                  "k4_expert_files": len(any_k4),
+                  "index_files": len(any_idx),
+                  "hash_files_verified": verified,
+                  "bytes_on_disk": total,
+                  "note": "pre-release weights (not post-quant tuned); re-pin on tuned update",
+              }
+              marker.write_text(json.dumps(receipt, indent=2) + "\n")
+              print(f"verified {verified} files, {len(any_k4)} K4 experts + {len(any_idx)} index, {total/2**30:.1f} GiB on disk", flush=True)
+              PY
+              echo "pull + verify complete: $marker"
+          resources:
+            requests: {cpu: "500m", memory: 1Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: model-cache-ephemeral-v2

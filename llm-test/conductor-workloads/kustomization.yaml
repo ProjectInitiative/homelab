@@ -18,3 +18,5 @@ resources:
   - workloads/flare-glm53
   - workloads/cygnet-classifier-amd
   - workloads/cygnet-classifier-nvidia
+  - workloads/ergo-tessera
+  - workloads/glm53-flash-tessera

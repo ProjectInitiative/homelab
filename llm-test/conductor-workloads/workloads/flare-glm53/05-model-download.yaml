@@ -14,7 +14,7 @@ metadata:
     purpose: model-cache-preload
 spec:
   ttlSecondsAfterFinished: 259200
-  suspend: false
+  suspend: true  # resuspended 2026-12-03: live run sat Pending 7d (scheduling storm); deleted from cluster. Re-trigger via kubectl patch when the Flare lane is wanted again.
   backoffLimit: 2147483647
   template:
     metadata:

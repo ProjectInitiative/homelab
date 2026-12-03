@@ -1,0 +1,159 @@
+# One-off manual trigger for the ergo-tessera cache pull.
+#
+# This is the Git lane's 05-model-pull.yaml with suspend: false and a distinct
+# name (-manual-v1) so it never fights Argo over the Git-owned Job. Apply it
+# directly; it is NOT in the kustomization.
+#
+#   kubectl apply -f llm-test/conductor-workloads/workloads/ergo-tessera/06-model-pull-once.yaml
+#   kubectl -n llm-test logs -f job/ergo-tessera-cache-pull-manual-v1
+#
+# Pulls kindlingai/amazon-ergo-exlr8-k2-k3-k4@b80b78b0 (2026-12-03, pre-release),
+# K4-only profile (~545 GiB): all K4 expert files (incl. the shared expert,
+# which is stored ONLY in k4 files) + dense + DSpark drafter + manifests +
+# hashes, onto the NEW encrypted cache tier model-cache-ephemeral-v2.
+# Verifies metadata, drafter completeness, k4-manifest width sanity,
+# 63 K4 + 63 index files with zero K2/K3 leak, per-file sha256; writes
+# /models/.ergo-tessera-download-complete.json on success.
+# Resumable: interrupted files stay as .part and re-run continues.
+# Pinned to chronometer (dgx-spark-dedicated toleration) — house pattern.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-tessera-cache-pull-manual-v1
+  namespace: llm-test
+  labels:
+    app: ergo-tessera-cache-pull
+    lane: ergo-tessera
+    purpose: model-cache-preload
+spec:
+  suspend: false
+  ttlSecondsAfterFinished: 604800
+  backoffLimit: 2147483647
+  activeDeadlineSeconds: 172800
+  template:
+    metadata:
+      labels:
+        app: ergo-tessera-cache-pull
+        lane: ergo-tessera
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: chronometer
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: puller
+          image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            # 62.5 MB/s cap — same as flash pull; 545 GiB at this rate is
+            # ~2.5h, well inside the 48h deadline.
+            - {name: RATE, value: "62500000"}
+            - {name: MAX_FILE_WORKERS, value: "6"}
+            - {name: MAX_REPO_WORKERS, value: "1"}
+            - {name: PROGRESS_INTERVAL, value: "30"}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - {name: RECEIPT_PATH, value: /models/.ergo-tessera-pull-receipt.json}
+            - name: PULL_MODELS
+              value: >-
+                kindlingai/amazon-ergo-exlr8-k2-k3-k4@b80b78b09a996972c7fe2a2900161cc4e1a27d84#config.json|generation_config.json|tokenizer*.json|chat_template.jinja|manifests/*|dense/*|drafter/*|experts/*.index.safetensors|experts/*.k4.safetensors|hashes/*
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: huggingface
+                  key: HF_TOKEN
+                  optional: true
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              repo=kindlingai/amazon-ergo-exlr8-k2-k3-k4
+              rev=b80b78b09a996972c7fe2a2900161cc4e1a27d84
+              marker=/models/.ergo-tessera-download-complete.json
+              snap=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/$rev
+              rm -f "$marker"
+              python3 /opt/puller/puller.py
+              python3 - "$snap" "$repo" "$rev" "$marker" <<'PY'
+              import hashlib, json, pathlib, sys
+              root, repo, rev = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+              marker = pathlib.Path(sys.argv[4])
+
+              # 1. metadata present
+              required = ["config.json", "tokenizer.json", "tokenizer_config.json",
+                          "chat_template.jinja", "generation_config.json"]
+              missing = [n for n in required if not (root / n).is_file()]
+              if missing:
+                  raise SystemExit(f"missing metadata: {missing}")
+
+              # 2. drafter present (DSpark speculative decoder is part of the
+              #    serving story; a pull without it would need a re-pull)
+              if not (root / "drafter/config.json").is_file() or not list(root.glob("drafter/dense/*.safetensors")):
+                  raise SystemExit("drafter/ incomplete")
+
+              # 3. manifest sanity: k4 manifest parses, routed width == K4,
+              #    shared expert K4 (README documents shared always-K4)
+              mpath = root / "manifests/exlr8-manifest-k4.json"
+              if not mpath.is_file():
+                  raise SystemExit("missing manifests/exlr8-manifest-k4.json")
+              manifest = json.loads(mpath.read_text())
+              widths = set()
+              def collect(node):
+                  if isinstance(node, dict):
+                      for v in node.values(): collect(v)
+                  elif isinstance(node, list):
+                      for v in node: collect(v)
+                  elif isinstance(node, int) and not isinstance(node, bool) and node in (2, 3, 4):
+                      widths.add(node)
+              collect(manifest)
+              if 4 not in widths or widths - {3, 4}:
+                  raise SystemExit(f"k4 manifest width set unexpected: {sorted(widths)}")
+
+              # 4. file-set checks: 63 K4 expert files (L1-L63), zero K2 leak
+              any_k4 = list(root.glob("experts/*.k4.safetensors"))
+              any_idx = list(root.glob("experts/*.index.safetensors"))
+              if len(any_k4) < 63 or len(any_idx) < 63:
+                  raise SystemExit(f"expert file set incomplete: {len(any_k4)} k4, {len(any_idx)} index")
+              if list(root.glob("experts/*.k2.safetensors")) or list(root.glob("experts/*.k3.safetensors")):
+                  raise SystemExit("K2/K3 file present; include filter leaked (expected K4-only)")
+
+              # 5. verify every downloaded file against hashes/*.sha256
+              hashes = sorted(root.rglob("hashes/*.sha256"))
+              if not hashes:
+                  raise SystemExit("no hash files downloaded")
+              verified = 0
+              for h in hashes:
+                  rel = h.relative_to(root / "hashes")
+                  target = root / rel.with_suffix("")  # strip .sha256
+                  if not target.is_file():
+                      continue  # hash for a file outside our filter (e.g. K2/K3)
+                  want = h.read_text().split()[0]
+                  got = hashlib.sha256(target.read_bytes()).hexdigest()
+                  if got != want:
+                      raise SystemExit(f"hash mismatch: {rel}")
+                  verified += 1
+              total = sum(f.stat().st_size for f in root.rglob("*") if f.is_file())
+              receipt = {
+                  "checkpoint": repo,
+                  "revision": rev,
+                  "profile": "k4-experts + shared-k4 + dense + drafter + manifests + hashes (no k2, no k3 experts)",
+                  "manifests": sorted(p.name for p in (root / "manifests").glob("*.json")),
+                  "k4_expert_files": len(any_k4),
+                  "index_files": len(any_idx),
+                  "hash_files_verified": verified,
+                  "bytes_on_disk": total,
+                  "note": "pre-release weights (not post-quant tuned); re-pin on tuned update",
+              }
+              marker.write_text(json.dumps(receipt, indent=2) + "\n")
+              print(f"verified {verified} files, {len(any_k4)} K4 experts + {len(any_idx)} index, {total/2**30:.1f} GiB on disk", flush=True)
+              PY
+              echo "pull + verify complete: $marker"
+          resources:
+            requests: {cpu: "500m", memory: 1Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: model-cache-ephemeral-v2
