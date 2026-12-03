@@ -1,25 +1,31 @@
 # Garage LMDB compaction orchestrator — manually triggered, NEVER auto-synced.
 #
-# Design (2026-11-12, RISK-0046): the actual swap is done by the
+# Design (v2, 2026-12-03, RISK-0046): the actual compaction is done by the
 # lmdb-compactor INIT CONTAINER inside each recreated garage pod (see
-# clusters/mc.yaml garage KUSTOMIZE_PATCH). This Job only sequences pod
-# deletions one at a time behind hard health gates. Nothing here touches
-# PVCs, OpenBao, or garage data.
+# clusters/mc.yaml garage KUSTOMIZE_PATCH): mdb_copy -c the live DB into an
+# emptyDir staging volume, mdb_dump-sha256 verify, swap. This Job only
+# sequences pod deletions one at a time behind hard health gates. Nothing
+# here touches PVCs, OpenBao, or garage data directly.
+#
+# WHEN DOES COMPACTION RUN? Only when a garage pod restarts (init container
+# evaluates gates at every boot; the >=40GiB absolute gate / 2x-ratio gate
+# decide whether it actually compacts). This Job exists to make those
+# restarts deliberate, one-at-a-time, and health-gated — compaction is NEVER
+# scheduled and NEVER runs during an uncontrolled restart without the same
+# fail-open gates.
 #
 # Workflow:
-#   1. Sync this app once (argocd app sync garage-compactor) — Job is
-#      SUSPENDED, so it deploys inert. RBAC/SA become active.
-#   2. Dry run:  kubectl create job --from=job/garage-compactor garage-compact-dry \
-#                  -n garage
-#      ...but override STAGE: edit the Job (kubectl set env job/... STAGE=dry)
-#      or use the one-liner below. Default env is STAGE=dry.
+#   1. The Job deploys inert (suspend: true) with every garage app sync —
+#      it lives in the same kustomization as the main garage app.
+#   2. Dry run: kubectl create job --from=job/garage-compactor garage-compact-dry -n garage
+#      (template default is STAGE=dry — gates are checked, no pods deleted)
 #   3. Real run: kubectl set env job/garage-compactor STAGE=real -n garage &&
 #                kubectl create job --from=job/garage-compactor garage-compact-$(date +%m%d) -n garage
 #      (set STAGE back to dry after the pass: kubectl set env job/garage-compactor STAGE=dry -n garage)
-#   4. Destructive steps to reclaim space (after a verified real pass):
-#      for each node: kubectl delete pod garage-N  # init container swaps
-#      then: kubectl exec garage-N -n garage -- ls -la /mnt/meta   # confirm shrunken db.lmdb
-#      and finally remove db.lmdb.precompact-* backups manually once confident.
+#   4. No manual backup cleanup needed in v2: the init container deletes the
+#      precompact backup itself after hash-verification (snapshots + 2
+#      healthy peers cover rollback). Set KEEP_BACKUP=1 on the init
+#      container if you ever want one retained.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -75,7 +81,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: orchestrator
-          image: ghcr.io/projectinitiative/garage-lmdb-compactor:latest
+          image: ghcr.io/projectinitiative/garage-lmdb-compactor:latest  # TODO: registry gate (same as init container)
           imagePullPolicy: IfNotPresent
           command: ["/bin/garage-compact-orchestrator"]
           env:
@@ -86,4 +92,4 @@ spec:
             - name: SOAK_S
               value: "600"          # settle time between nodes
             - name: WAIT_TIMEOUT_S
-              value: "900"          # pod Ready timeout after delete
+              value: "1800"         # pod Ready timeout — init container may compact for many minutes

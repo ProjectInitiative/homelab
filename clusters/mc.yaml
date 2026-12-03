@@ -453,35 +453,45 @@ apps:
 # 2026-11-12: snapshots VCT patch merged into the KUSTOMIZE_PATCH above
 # (the CMP consumes a single KUSTOMIZE_PATCH env); updateStrategy OnDelete
 # added for the v2.6.0 manual rollout.
-# DISABLED 2026-11-12: compactor image is a PRIVATE ghcr package
-# (anonymous pull = 403 DENIED) — garage-2 cannot pull it on a node without a
-# content cache. Re-enable only after adding an imagePullSecret (read:packages
-# PAT) or making the package public.
-#             # 2026-11-12: LMDB compaction init container (RISK-0046). The chart
-#             # (pinned ref) has no extraInitContainers value, so it is injected
-#             # here instead. Fail-open gates: bloat ratio 2x, snapshot age
-#             # 5min..6h, >=2 ready peers each serving tokenless /health 200 —
-#             # any doubt -> no swap, garage boots on its existing DB.
-#             # DRY_RUN=1 until the first real swap is verified; then flip to
-#             # "0". Image built from generator/compactor-image (nix-build),
-#             # push: ghcr.io/projectinitiative/garage-lmdb-compactor:latest
+# v2 (2026-12-03) — READY-BUT-GATED init container: compacts the LIVE DB with
+# mdb_copy -c into an emptyDir staging volume, verifies logical contents via
+# mdb_dump sha256 (port of dotfiles packages/lmdb-compact), then swaps.
+# Runs as uid 1000 via the pod securityContext (same access as garage — no
+# root). Gates: >=40GiB absolute or 2x growth past last-compaction marker,
+# 8GiB floor, >=2 ready peers with /health 200. Every failure path is
+# fail-open: garage boots on its existing DB.
+#
+# STILL GATED ON: image registry (see below) — the private ghcr package
+# returns 403 on anonymous pull (garage-2 has no content cache). Enable only
+# after pushing to a pullable registry and replacing the image ref.
+#             # 2026-12-03: LMDB compaction init container v2 (RISK-0046)
 #             - op: add
 #               path: /spec/template/spec/initContainers/-
 #               value:
 #                 name: lmdb-compactor
-#                 image: ghcr.io/projectinitiative/garage-lmdb-compactor:latest
+#                 image: ghcr.io/projectinitiative/garage-lmdb-compactor:latest  # TODO registry
 #                 imagePullPolicy: IfNotPresent
 #                 env:
 #                   - name: DRY_RUN
-#                     value: "1"
+#                     value: "1"   # full pipeline, no swap; flip to "0" after first verified pass
+#                   - name: COMPACT_MIN_BYTES
+#                     value: "42949672960"   # 40GiB one-time-pass trigger
 #                 volumeMounts:
 #                   - name: meta
 #                     mountPath: /mnt/meta
-#                   - name: snapshots
-#                     mountPath: /snapshots
-# NOTE (merge 2026-12): the feat branch originally re-enabled this init
-# container (HEAD side of the conflict); it stays DISABLED per the
-# ghcr pull-failure note above until an imagePullSecret exists.
+#                   - name: staging
+#                     mountPath: /staging
+#             # emptyDir staging volume for the compacted copy (~8-40GB node
+#             # ephemeral disk; fsGroup=1000 owns it, cleaned up with the pod)
+#             - op: add
+#               path: /spec/template/spec/volumes/-
+#               value:
+#                 name: staging
+#                 emptyDir:
+#                   sizeLimit: 60Gi
+# NOTE: the orchestrator Job (bootstrap/base/garage/garage-compactor.yaml)
+# sequences pod deletions one at a time behind health gates — compaction
+# happens in each recreated pod's init container, never on a schedule.
   - name: garage-migrate
     plugin:
       name: kustomized-git-helm-v1.0
