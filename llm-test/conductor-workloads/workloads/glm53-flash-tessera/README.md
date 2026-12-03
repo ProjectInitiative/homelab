@@ -41,7 +41,10 @@ un-suspending if other pulls landed meanwhile.
 
 ## Runbook
 
-Un-suspend (single line):
+Un-suspend (single line). The Job pins to **chronometer** with the
+`dgx-spark-dedicated` toleration (house pattern) — the capstans are
+tainted or CPU-starved, so the pull lands on the DGX ring node that
+already mounts the v2 cache tier:
 
 ```bash
 kubectl -n llm-test patch job glm53-flash-tessera-cache-pull-v1 --type=merge -p '{"spec":{"suspend":false}}'
