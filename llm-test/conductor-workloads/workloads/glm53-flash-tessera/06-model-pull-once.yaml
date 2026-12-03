@@ -1,0 +1,148 @@
+# One-off manual trigger for the glm53-flash-tessera cache pull.
+#
+# This is the Git lane's 05-model-pull.yaml with suspend: false and a distinct
+# name (-manual-v1) so it never fights Argo over the Git-owned Job. Apply it
+# directly; it is NOT in the kustomization.
+#
+#   kubectl apply -f llm-test/conductor-workloads/workloads/glm53-flash-tessera/06-model-pull-once.yaml
+#   kubectl -n llm-test logs -f job/glm53-flash-tessera-cache-pull-manual-v1
+#
+# Pulls kindlingai/glm-5.3-flash-exlr8-k2-k3-k4@dd31288a (2026-11-30), all-K4
+# profile (~155 GiB): all K4 experts + dense + tp1..tp4 index slices +
+# manifests + hashes, onto the NEW encrypted cache tier
+# model-cache-ephemeral-v2. Verifies metadata, k4-manifest width sanity,
+# K2-leak guard, per-file sha256; writes
+# /models/.glm53-flash-tessera-download-complete.json on success.
+# Resumable: interrupted files stay as .part and re-run continues.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: glm53-flash-tessera-cache-pull-manual-v1
+  namespace: llm-test
+  labels:
+    app: glm53-flash-tessera-cache-pull
+    lane: glm53-flash-tessera
+    purpose: model-cache-preload
+spec:
+  suspend: false
+  ttlSecondsAfterFinished: 604800
+  backoffLimit: 2147483647
+  activeDeadlineSeconds: 86400
+  template:
+    metadata:
+      labels:
+        app: glm53-flash-tessera-cache-pull
+        lane: glm53-flash-tessera
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      containers:
+        - name: puller
+          image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            - {name: RATE, value: "62500000"}
+            - {name: MAX_FILE_WORKERS, value: "6"}
+            - {name: MAX_REPO_WORKERS, value: "1"}
+            - {name: PROGRESS_INTERVAL, value: "30"}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - {name: RECEIPT_PATH, value: /models/.glm53-flash-tessera-pull-receipt.json}
+            - name: PULL_MODELS
+              value: >-
+                kindlingai/glm-5.3-flash-exlr8-k2-k3-k4@dd31288aa3a2a29456d682e4b135548b596c70f7#config.json|generation_config.json|tokenizer*.json|chat_template.jinja|manifests/*|dense/*|index-slices/*|experts/*.index.safetensors|experts/*.k4.safetensors|hashes/*
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: huggingface
+                  key: HF_TOKEN
+                  optional: true
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              repo=kindlingai/glm-5.3-flash-exlr8-k2-k3-k4
+              rev=dd31288aa3a2a29456d682e4b135548b596c70f7
+              marker=/models/.glm53-flash-tessera-download-complete.json
+              snap=/models/.cache/huggingface/hub/models--kindlingai--glm-5.3-flash-exlr8-k2-k3-k4/snapshots/$rev
+              rm -f "$marker"
+              python3 /opt/puller/puller.py
+              python3 - "$snap" "$repo" "$rev" "$marker" <<'PY'
+              import hashlib, json, pathlib, sys
+              root, repo, rev = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+              marker = pathlib.Path(sys.argv[4])
+
+              # 1. metadata present
+              required = ["config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"]
+              missing = [n for n in required if not (root / n).is_file()]
+              if missing:
+                  raise SystemExit(f"missing metadata: {missing}")
+
+              # 2. manifest sanity: the all-K4 manifest must parse and contain
+              #    NO K2 widths (2); K3 may appear only for MTP-style entries.
+              #    (mirrors glm53-exlr8-k4 receipt logic)
+              mpath = root / "manifests/exlr8-manifest-k4.json"
+              if not mpath.is_file():
+                  raise SystemExit("missing manifests/exlr8-manifest-k4.json")
+              manifest = json.loads(mpath.read_text())
+              widths = set()
+              def collect(node):
+                  if isinstance(node, dict):
+                      for v in node.values(): collect(v)
+                  elif isinstance(node, list):
+                      for v in node: collect(v)
+                  elif isinstance(node, int) and not isinstance(node, bool) and node in (2, 3, 4):
+                      widths.add(node)
+              collect(manifest)
+              if 2 in widths or 4 not in widths or widths - {3, 4}:
+                  raise SystemExit(f"k4 manifest width set unexpected: {sorted(widths)}")
+
+              # 3. spot-check file sets: K4 for a mid layer, NO mid-layer K2
+              checks = ["experts/exlr8-layer-020.k4.safetensors"]
+              # layer numbering varies; accept either naming style
+              any_k4 = list(root.glob("experts/*.k4.safetensors"))
+              if len(any_k4) < 40:
+                  raise SystemExit(f"too few K4 expert files: {len(any_k4)}")
+              if list(root.glob("experts/*.k2.safetensors")):
+                  raise SystemExit("K2 file present; include filter leaked")
+              for rel in checks:
+                  if not (root / rel).is_file():
+                      print(f"note: spot-check {rel} absent (layer count/naming differs) — glob checks above are authoritative")
+
+              # 4. verify every downloaded expert/dense file against its .sha256
+              hashes = sorted(root.rglob("hashes/*.sha256"))
+              if not hashes:
+                  raise SystemExit("no hash files downloaded")
+              verified = 0
+              for h in hashes:
+                  rel = h.relative_to(root / "hashes")
+                  target = root / rel.with_suffix("")  # strip .sha256
+                  if not target.is_file():
+                      continue  # hash for a file outside our filter (e.g. K2/K3)
+                  want = h.read_text().split()[0]
+                  got = hashlib.sha256(target.read_bytes()).hexdigest()
+                  if got != want:
+                      raise SystemExit(f"hash mismatch: {rel}")
+                  verified += 1
+              total = sum(f.stat().st_size for f in root.rglob("*") if f.is_file())
+              receipt = {
+                  "checkpoint": repo,
+                  "revision": rev,
+                  "profile": "all-k4 + dense + meta + tp1-tp4 index slices (no k2, no k3 experts)",
+                  "manifests": sorted(p.name for p in (root / "manifests").glob("*.json")),
+                  "k4_expert_files": len(any_k4),
+                  "hash_files_verified": verified,
+                  "bytes_on_disk": total,
+              }
+              marker.write_text(json.dumps(receipt, indent=2) + "\n")
+              print(f"verified {verified} files, {len(any_k4)} K4 experts, {total/2**30:.1f} GiB on disk", flush=True)
+              PY
+              echo "pull + verify complete: $marker"
+          resources:
+            requests: {cpu: "500m", memory: 1Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: model-cache-ephemeral-v2
