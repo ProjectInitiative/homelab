@@ -8,13 +8,15 @@
 # (GLM-5.3-Flash is NOT tessera-loadable: its glm5_next wrapper config has
 # no arch match anywhere in upstream — the flash lane pivot note.)
 #
-# WHY TP=4 (2026-12-04 incident): the weight-streaming pager pins each
-# layer's full sharded expert set in page-locked host memory
-# (cuMemHostAlloc, engine/plan/run-device/src/paged.rs). At TP=2 that is
-# ~254 GiB/rank of UNPAGEABLE memory on a 128 GB UMA box — structurally
-# impossible, and the allocation pressure killed the sextant node
-# (reboot) and flapped chronometer. At TP=4 the pin is ~127 GiB/rank:
-# fits, tight, upstream's stated target ("four sparks (or three!)").
+# WHY TP=4 ON THE K3 MANIFEST (2026-12-04 incident + correction): the
+# weight-streaming pager pins each layer's full sharded expert set in
+# page-locked host memory (cuMemHostAlloc, paged.rs). Nobody upstream
+# runs full-K4 on 4 sparks: the community configuration is ~3 bpw
+# (~400 GB total, dealign.ai "30-50 tok/s on 4x sparks"), i.e. the k3
+# manifest. At k3/TP=4 each rank holds ~105 GB of weights (95 routed +
+# 8 dense + shared + drafter) against ~117 GB usable: real headroom for
+# KV + activations. Full-K4 would need ~126 GB/rank pinned: over the
+# line (the TP=2 attempt that rebooted sextant was this math at 2 ranks).
 #
 # RANK SHAPE — 4 members, not replicas: tessera rank order = position in
 # the --peers list, so rank identity must be DETERMINISTIC across
@@ -44,10 +46,17 @@
 # per-member headless Services (publishNotReadyAddresses) and gets its
 # own IP from the downward API.
 #
-# Reads: TESSERA_READS=direct (O_DIRECT) — a 545 GiB checkpoint read
-# through the page cache on a 128 GB box is self-sabotage (the 2026-12-04
-# incident: failed load attempts left GiBs of stale file-backed pages;
-# two ranks refilling faster than reclaim -> node OOM).
+# Reads: TESSERA_READS=direct (O_DIRECT) — a multi-hundred-GiB checkpoint
+# read through the page cache on a 128 GB box is self-sabotage (the
+# 2026-12-04 incident: failed load attempts left GiBs of stale file-backed
+# pages; two ranks refilling faster than reclaim -> node OOM).
+#
+# Speculative decoding: --draft auto resolves <model>/drafter/ (the
+# DSparkDraftModel in the weights; drafter/config.json carries
+# dflash_config, loaded by tessera's DFlash2 task). With slots > 1 and
+# MoE, adaptive draft length is ON by default (auto_batch_adaptive,
+# task/draft.rs) — no --spec-len needed. Multi-rank TP + draft is
+# supported upstream (#466).
 #
 # desiredState is RUNTIME-ONLY (operator policy 2026-11-11): never in Git;
 # the ManagedWorkload (managed-workload.yaml) registers the lane STANDBY
@@ -163,10 +172,10 @@ data:
     set -euo pipefail
     rank=${RANK:?RANK required (0-3)}
     model=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
-    test -s /models/.ergo-tessera-download-complete.json || { echo "pull receipt missing" >&2; exit 1; }
+    test -s /models/.ergo-tessera-k3-complete.json || { echo "k3 pull receipt missing" >&2; exit 1; }
     test -s "$model/config.json" || { echo "model snapshot incomplete" >&2; exit 1; }
     peers=$(/launch/discover-peers.sh)
-    echo "rank $rank: peers=$peers manifest=k4 sums=host moe=tp streaming=on reads=direct"
+    echo "rank $rank: peers=$peers manifest=k3 draft=auto sums=host moe=tp streaming=on reads=direct"
     if [ "$rank" != "0" ]; then
       head_ip=${peers%%,*}          # rank 0 is always first in the list
       for i in $(seq 1 600); do
@@ -187,7 +196,8 @@ data:
     # 128 GB — if the engine OverBudgets here, the lever is a mixed-width
     # manifest (K3/K2 experts), not more nodes.
     exec tesserax --model "$model" serve \
-      --manifest k4 --served-model-name Amazon-Ergo \
+      --manifest k3 --served-model-name Amazon-Ergo \
+      --draft auto \
       --host 0.0.0.0 --port 8000 \
       --rank "$rank" --peers "$peers" \
       --moe tp --sums host \
@@ -229,7 +239,7 @@ spec:
       # bounded retry, fails closed below 115 GiB host-visible.
       initContainers:
         - name: reclaim-vm-cache
-          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          image: ghcr.io/kindlingai/tessera@sha256:1898b25623eb87ef256570cc46909972b26a005a4706faa9c022555b8bd80871
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -254,7 +264,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: tesserax
-          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          image: ghcr.io/kindlingai/tessera@sha256:1898b25623eb87ef256570cc46909972b26a005a4706faa9c022555b8bd80871
           imagePullPolicy: IfNotPresent
           command: ["/bin/bash", "-ec"]
           args: ["/launch/launch-rank.sh"]
@@ -328,7 +338,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       initContainers:
         - name: reclaim-vm-cache
-          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          image: ghcr.io/kindlingai/tessera@sha256:1898b25623eb87ef256570cc46909972b26a005a4706faa9c022555b8bd80871
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -353,7 +363,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: tesserax
-          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          image: ghcr.io/kindlingai/tessera@sha256:1898b25623eb87ef256570cc46909972b26a005a4706faa9c022555b8bd80871
           imagePullPolicy: IfNotPresent
           command: ["/bin/bash", "-ec"]
           args: ["/launch/launch-rank.sh"]
@@ -412,7 +422,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       initContainers:
         - name: reclaim-vm-cache
-          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          image: ghcr.io/kindlingai/tessera@sha256:1898b25623eb87ef256570cc46909972b26a005a4706faa9c022555b8bd80871
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -437,7 +447,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: tesserax
-          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          image: ghcr.io/kindlingai/tessera@sha256:1898b25623eb87ef256570cc46909972b26a005a4706faa9c022555b8bd80871
           imagePullPolicy: IfNotPresent
           command: ["/bin/bash", "-ec"]
           args: ["/launch/launch-rank.sh"]
@@ -496,7 +506,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       initContainers:
         - name: reclaim-vm-cache
-          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          image: ghcr.io/kindlingai/tessera@sha256:1898b25623eb87ef256570cc46909972b26a005a4706faa9c022555b8bd80871
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -521,7 +531,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: tesserax
-          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          image: ghcr.io/kindlingai/tessera@sha256:1898b25623eb87ef256570cc46909972b26a005a4706faa9c022555b8bd80871
           imagePullPolicy: IfNotPresent
           command: ["/bin/bash", "-ec"]
           args: ["/launch/launch-rank.sh"]

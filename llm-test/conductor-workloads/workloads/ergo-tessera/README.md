@@ -1,11 +1,10 @@
-# ergo-tessera — Amazon Ergo on the tessera engine (TP=4, full ring)
+# ergo-tessera — Amazon Ergo on the tessera engine (TP=4, full ring, k3)
 
-**Status: TP=4 LANE STAGED.** The pull is COMPLETE (545 GiB, receipt on
-`model-cache-ephemeral-v2`), the engine pin is the official upstream image
-(built 2026-12-04 from `9f07a86c` = v0.5.8), and serving manifests +
-ManagedWorkload are in Git, STANDBY. The cutover script demotes
-`glm53-flash-1104` (2 sparks) and promotes ergo (4 sparks) — full-ring
-takeover, 1104 is down for the whole ergo startup.
+**Status: TP=4 K3 LANE STAGED.** Base pull COMPLETE (545 GiB K4 profile);
+the serving lane runs the **k3 manifest** (routed@k3, shared@k4) — the
+~3 bpw configuration the community actually runs on 4 sparks. A k3
+addendum pull (63 files, ~381 GiB) must complete before promotion; see
+Runbook. Engine pinned to the current upstream build.
 
 ## Why TP=4 and not TP=2 (2026-12-04 incident report)
 
@@ -23,11 +22,15 @@ from tessera source (`engine/plan/run-device/src/paged.rs`):
   structurally impossible. Some rank-start cycles got past the 10s join
   and into plan allocation; the pinned-allocation pressure took sextant
   down to a reboot and flapped chronometer.
-- TP=4 pins ~**127 GiB/rank**: fits, tight. This matches upstream's
-  stated target ("four sparks (or three!)"). If TP=4 OverBudgets anyway,
-  the lever is a **mixed-width manifest** (K3/K2 experts = smaller pinned
-  set), not more nodes. The resumable puller can fetch k2/k3 expert files
-  later without re-pulling anything.
+- **Correction (2026-12-04, upstream-verified)**: nobody runs full-K4 on
+  4 sparks. The working community configuration is ~**3 bpw, ~400 GB
+  total** (dealign.ai: "30-50 tok/s decode, ~1800 tok/s prefill on 4x
+  sparks"; DGPP's quants: "all fitting on a 4-spark cluster"). That is
+  the **k3 manifest** in our checkpoint: routed@k3 + shared@k4.
+- k3 at TP=4 = **~105 GB of weights per rank** (95 routed + 8 dense +
+  shared + drafter) against ~117 GB usable: real headroom for KV,
+  activations, and the CUDA context. Full-K4 (~126 GB/rank) stays over
+  the line — do not switch back to it on this cluster.
 
 ## TP=4 rank shape: 4 members, not replicas
 
@@ -53,16 +56,19 @@ workers wait for it — bounded probe, then exec.
 | Item | Pin |
 |---|---|
 | Checkpoint | `kindlingai/amazon-ergo-exlr8-k2-k3-k4 @ b80b78b09a996972c7fe2a2900161cc4e1a27d84` (2026-12-03) |
-| Status | PRE-RELEASE — a post-quant tuned re-encode forces a re-pull: re-pin here + `launch-rank.sh` snapshot path together (checked 2026-12-04: only a metadata commit after our pin; config.json byte-identical) |
-| Engine | `ghcr.io/kindlingai/tessera` `main` index digest `sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b` (built 2026-12-04 18:41Z from `9f07a86c` = v0.5.8) |
+| Status | PRE-RELEASE — the post-quant tuned re-encode had NOT landed as of 2026-12-04 20:45Z (main still `ef196f63`, one metadata commit after our pin; config.json byte-identical). The community's 1700 pp/s / ~48 tok/s numbers were measured on these pre-release weights with the newer engine. When the tuned re-encode lands: re-pin here + `launch-rank.sh` snapshot path together and re-pull |
+| Engine | `ghcr.io/kindlingai/tessera` `main` index digest `sha256:1898b25623eb87ef256570cc46909972b26a005a4706faa9c022555b8bd80871` (built 2026-12-04 20:45Z from `6eb60203` = v0.5.8-21; carries the MoE BF16 prefill/decode perf work behind the community's ~1800 pp/s numbers) |
+| Spec decoding | `--draft auto` uses the DSpark drafter in `drafter/` (already local); adaptive draft length is automatic with slots > 1 + MoE; multi-rank TP + draft supported upstream (#466) |
 | Reads | `TESSERA_READS=direct` (O_DIRECT) — a 545 GiB checkpoint through the page cache on a 128 GB box is self-sabotage |
 | Tier | `model-cache-ephemeral-v2` (3 TiB encrypted) |
 | Receipt | `/models/.ergo-tessera-download-complete.json` |
 
 ## Files
 
-- `05-model-pull.yaml` — suspended Job (pull COMPLETE; kept for re-pull on
-  the tuned re-encode). `06-model-pull-once.yaml` is the manual form.
+- `05-model-pull.yaml` — suspended Job (base pull COMPLETE; kept for
+  re-pull on the tuned re-encode). `06-model-pull-once.yaml` is the manual
+  form. `05b-model-pull-k3.yaml` — manual k3 addendum pull (not in the
+  kustomization), required before promotion.
 - `10-kernel-cache-warm.yaml` — suspended warm Job (`check-kernels` +
   single-rank tiny-window load). NOTE: it is written for a 1-rank
   `--model` load; at TP=4 the serving ranks compile their own plans into
@@ -81,23 +87,41 @@ workers wait for it — bounded probe, then exec.
 
 ## Runbook
 
-1. Merge the PRs, let Argo sync (verify all 4 ergo Deployments exist).
-2. Confirm the nodes are healthy after the 2026-12-04 incident (sextant
-   rebooted; chronometer flapped): `kubectl get nodes -w` until all four
-   DGX nodes are Ready and stay Ready.
-3. Run the cutover (single line):
+1. Confirm the nodes are healthy after the 2026-12-04 incident (sextant
+   rebooted; chronometer flapped): `kubectl get nodes` with the Ready
+   condition, all four DGX nodes True and stable.
+2. Pull the k3 expert files (manual Job, ~1.8h; resumable):
+
+```bash
+kubectl apply -f llm-test/conductor-workloads/workloads/ergo-tessera/05b-model-pull-k3.yaml
+kubectl -n llm-test logs -f job/ergo-tessera-k3-pull-manual-v1
+```
+
+   Complete only when the Job is Complete and the receipt
+   `/models/.ergo-tessera-k3-complete.json` exists (63 files, hashes
+   verified). The serving ranks gate on that receipt.
+3. Merge the PRs, let Argo sync (verify all 4 ergo Deployments exist and
+   reference the `1898b256` engine digest).
+4. If a lane recovery left a Pending head from the earlier incident and
+   astrolabe's scheduler view still shows its GPU as claimed, restart the
+   device plugin on astrolabe (re-registers the device):
+   `kubectl -n kube-system delete pod nvidia-device-plugin-7nkjk` — ONLY
+   after the lane is demoted or the k3 receipt exists.
+5. Run the cutover (single line):
 
 ```bash
 bash llm-test/conductor-workloads/workloads/ergo-tessera/cutover.sh
 ```
 
-4. Watch: `kubectl -n llm-test get mw ergo-tessera -w` and
+6. Watch: `kubectl -n llm-test get mw ergo-tessera -w` and
    `kubectl -n llm-test logs deploy/ergo-tessera-head -f`.
    Good signs: `backend: cuda` (not `host`), `cache reclaim passed`,
    `rank 0 meet port is up after N probe(s)`, then `compile:` progress
    and the kernel-cache PVC filling.
-5. Probes once Ready: `POST http://<dgx-spark-backend>:8000/v1/chat/completions`
-   and the native Jev endpoint `POST /v1/systemone`.
+7. Probes once Ready: `POST http://<dgx-spark-backend>:8000/v1/chat/completions`
+   and the native Jev endpoint `POST /v1/systemone`. Spec decoding is on
+   (`--draft auto`); expect the community ballpark of ~30-50 tok/s decode
+   and ~1800 tok/s prefill at this width.
 
 ## Watch items
 
