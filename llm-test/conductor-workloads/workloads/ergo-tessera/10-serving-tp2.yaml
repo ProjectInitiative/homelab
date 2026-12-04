@@ -167,6 +167,34 @@ spec:
             - labelSelector:
                 matchLabels: {lane: ergo-tessera}
               topologyKey: kubernetes.io/hostname
+      # RISK-0017: a just-stopped resident leaves GB10 UMA MemAvailable in the
+      # dumps; the 1104 lane runs this same reclaim as a per-rank privileged
+      # init. Bounded retry, fails closed below 115 GiB host-visible.
+      initContainers:
+        - name: reclaim-vm-cache
+          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${ERGO_MIN_AVAIL_GIB:-115} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: ERGO_MIN_AVAIL_GIB, value: "115"}
+          securityContext: {privileged: true}
       # NO init container for peer discovery: see ConfigMap header. Discovery
       # happens inside the main container (launch-rank.sh retries ~10 min).
       containers:
@@ -235,6 +263,32 @@ spec:
             - labelSelector:
                 matchLabels: {lane: ergo-tessera}
               topologyKey: kubernetes.io/hostname
+      # RISK-0017: same privileged cache-reclaim init as the worker rank.
+      initContainers:
+        - name: reclaim-vm-cache
+          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${ERGO_MIN_AVAIL_GIB:-115} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: ERGO_MIN_AVAIL_GIB, value: "115"}
+          securityContext: {privileged: true}
       containers:
         - name: tesserax
           image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
