@@ -75,9 +75,12 @@ data:
     if [ "$role" = head ]; then peer_svc=glm53-flash-tessera-worker-rendezvous; else peer_svc=glm53-flash-tessera-head-rendezvous; fi
     # Single-replica peers: first A record is the peer. Retry ~10 min for
     # pod-object creation; publishNotReadyAddresses removes readiness lag.
+    # NOTE: getent exits 2 on NXDOMAIN — with set -e that would abort the
+    # loop on the first miss (worker starts before head exists), so every
+    # lookup is guarded with || true and judged by its empty output.
     peer=''
     for i in $(seq 1 60); do
-      peer=$(getent ahostsv4 "$peer_svc.$ns.svc.cluster.local" | awk '{print $1; exit}')
+      peer=$(getent ahostsv4 "$peer_svc.$ns.svc.cluster.local" 2>/dev/null | awk 'NR==1{print $1; exit}') || true
       [ -n "$peer" ] && break
       sleep 10
     done
