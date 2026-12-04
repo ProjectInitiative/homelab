@@ -1,11 +1,25 @@
-# Conductor registration for the Amazon Ergo tessera TP=2 lane.
-# Registered STANDBY at priority 70 (below 1104's 90 and 1104-b's 80): it
-# never preempts the production lanes; promote to Resident via SSA
-# (ops-intent field manager) only after the manual smoke passes.
-# desiredState is RUNTIME-ONLY (operator policy 2026-11-11): never in Git.
-# Startup grace is generous: first load compiles 64-layer/256-expert kernels
-# into the shared kernel cache AND pages weights (--allow-weight-streaming);
-# later starts are warm.
+# Conductor registration for the Amazon Ergo tessera TP=4 lane.
+# Registered STANDBY at priority 70: it demands all 4 pool slots, so it can
+# only go Resident after glm53-flash-1104 (2 sparks) is demoted. Promote via
+# SSA (ops-intent field manager) or cutover.sh; desiredState is RUNTIME-ONLY
+# (operator policy 2026-11-11): never in Git.
+#
+# FOUR MEMBERS, NO PLACEMENT MODE: tessera rank order = position in the
+# --peers list, so rank identity must be deterministic across restarts —
+# one member per rank (head + worker-a/b/c), each a 1-replica Deployment
+# with its own headless rendezvous Service. Conductor's state machine
+# starts workers by startOrder before the head (verified in
+# scheduler/pkg/controller/workload.go, 2026-12-04), but its placement
+# modes (bestRoute/adjacent) require exactly one worker member
+# (WorkerCardinality block) — so this lane omits placement entirely and
+# relies on the per-lane podAntiAffinity (10-serving-tp4.yaml) to force
+# the four ranks onto four distinct DGX nodes. Free placement is correct
+# for a full-ring lane: there is no placement choice to optimize.
+#
+# The weight-streaming pager pins ~127 GiB/rank of page-locked expert
+# memory at TP=4 (2026-12-04 finding) — tight on a 128 GB box; if the
+# engine OverBudgets, the lever is a mixed-width manifest (K3/K2
+# experts), not more nodes.
 apiVersion: conductor.projectinitiative.io/v1alpha1
 kind: ManagedWorkload
 metadata:
@@ -21,19 +35,26 @@ spec:
     deploymentSet:
       recoveryPolicy: RecreateTogether
       startupGracePeriod: 120m
-      placement:
-        mode: bestRoute
+      # NOTE: no placement block — see header. Free placement + lane-wide
+      # anti-affinity puts one rank per DGX node.
       members:
-        # Conductor's DeploymentSet machine ALWAYS starts workers before the
-        # head (PhaseStartingWorkers -> PhaseStartingHead; startOrder only
-        # orders workers among themselves — verified in
-        # scheduler/pkg/controller/workload.go, 2026-12-04). So the worker
-        # must reach its readyGate WITHOUT any head-side dependency: peer
-        # discovery is a retry loop inside the worker's main container, not
-        # an init container, so the pod satisfies ContainersRunning while the
-        # discovery loop is still spinning. The head then gets created and
-        # the two ranks meet.
-        - name: ergo-tessera-worker
+        # Conductor starts workers (startOrder order) before the head.
+        # Each rank reaches readyGate (ContainersRunning) while its
+        # alignment gate probes rank 0's meet port; no init-container
+        # discovery (that deadlocked the flash lane).
+        - name: ergo-tessera-worker-a
+          role: worker
+          startOrder: 10
+          stopOrder: 20
+          replicas: 1
+          readyGate: ContainersRunning
+        - name: ergo-tessera-worker-b
+          role: worker
+          startOrder: 10
+          stopOrder: 20
+          replicas: 1
+          readyGate: ContainersRunning
+        - name: ergo-tessera-worker-c
           role: worker
           startOrder: 10
           stopOrder: 20

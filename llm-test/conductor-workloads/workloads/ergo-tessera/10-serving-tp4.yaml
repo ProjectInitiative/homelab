@@ -1,0 +1,552 @@
+# Amazon Ergo tessera TP=4 serving lane — PHASE 1 (TCP sums, no RDMA).
+#
+# Engine: tessera official image ghcr.io/kindlingai/tessera, pinned to the
+# `main`-tag multi-arch index digest (built 2026-12-04 from 9f07a86c, v0.5.8).
+# Ergo is natively supported: config.json is model_type: ergo /
+# ErgoForCausalLM, root-level keys — the ergo arch (family/ergo/mod.rs,
+# #1619/#1660/#1728) parses and streams the exlr8 K4 experts directly.
+# (GLM-5.3-Flash is NOT tessera-loadable: its glm5_next wrapper config has
+# no arch match anywhere in upstream — the flash lane pivot note.)
+#
+# WHY TP=4 (2026-12-04 incident): the weight-streaming pager pins each
+# layer's full sharded expert set in page-locked host memory
+# (cuMemHostAlloc, engine/plan/run-device/src/paged.rs). At TP=2 that is
+# ~254 GiB/rank of UNPAGEABLE memory on a 128 GB UMA box — structurally
+# impossible, and the allocation pressure killed the sextant node
+# (reboot) and flapped chronometer. At TP=4 the pin is ~127 GiB/rank:
+# fits, tight, upstream's stated target ("four sparks (or three!)").
+#
+# RANK SHAPE — 4 members, not replicas: tessera rank order = position in
+# the --peers list, so rank identity must be DETERMINISTIC across
+# restarts. Four members (head + worker-a + worker-b + worker-c), each a
+# 1-replica Deployment with its OWN headless rendezvous Service, gives
+# each rank a stable DNS name and a stable index. Conductor's state
+# machine supports multiple worker members (StartingWorkers walks them by
+# startOrder), but its placement modes require exactly one worker
+# (WorkerCardinality block) — so this lane sets NO placement mode: the
+# pods land scheduler-free, and the required podAntiAffinity forces the
+# four ranks onto four distinct DGX nodes (the whole ring).
+#
+# Rank mechanics (frontend/comm/src/lib.rs): rank N connects to all lower
+# ranks and accepts higher ones, within a HARD-CODED 10s PATIENCE — not
+# configurable. A phase-shifted start (worker up before head) burns the
+# window and crash-loops. Mitigation inside launch-rank.sh: rank 0 binds
+# its meet port IMMEDIATELY (before model load); ranks >= 1 TCP-probe
+# rank 0's meet port until it answers, then exec — so every rank's join
+# window contains rank 0. Rank 1 additionally waits for ranks 2-3 to
+# exist? No: rank order is [head, a, b, c]; a lower rank never waits for
+# higher ones — the head accepts all three whenever they arrive within
+# its 10s window. The alignment gate therefore only needs rank>=1 to wait
+# for RANK 0, and Conductor's StartingWorkers phase handles worker
+# readiness ordering (a/b/c are all 'worker' role, started by startOrder).
+#
+# NO IPs OR PORTS IN CONFIG: each rank resolves its peers through the
+# per-member headless Services (publishNotReadyAddresses) and gets its
+# own IP from the downward API.
+#
+# Reads: TESSERA_READS=direct (O_DIRECT) — a 545 GiB checkpoint read
+# through the page cache on a 128 GB box is self-sabotage (the 2026-12-04
+# incident: failed load attempts left GiBs of stale file-backed pages;
+# two ranks refilling faster than reclaim -> node OOM).
+#
+# desiredState is RUNTIME-ONLY (operator policy 2026-11-11): never in Git;
+# the ManagedWorkload (managed-workload.yaml) registers the lane STANDBY
+# at priority 70 — it fills the whole 4-slot pool, so glm53-flash-1104
+# (2 sparks) must be demoted BEFORE this lane can go Resident.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ergo-tessera-head-rendezvous
+  namespace: llm-test
+  labels: {lane: ergo-tessera}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: ergo-tessera-head}
+  ports:
+    - {name: meet, port: 29600, targetPort: 29600, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ergo-tessera-worker-a-rendezvous
+  namespace: llm-test
+  labels: {lane: ergo-tessera}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: ergo-tessera-worker-a}
+  ports:
+    - {name: meet, port: 29600, targetPort: 29600, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ergo-tessera-worker-b-rendezvous
+  namespace: llm-test
+  labels: {lane: ergo-tessera}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: ergo-tessera-worker-b}
+  ports:
+    - {name: meet, port: 29600, targetPort: 29600, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ergo-tessera-worker-c-rendezvous
+  namespace: llm-test
+  labels: {lane: ergo-tessera}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: ergo-tessera-worker-c}
+  ports:
+    - {name: meet, port: 29600, targetPort: 29600, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ergo-tessera-api
+  namespace: llm-test
+  labels: {lane: ergo-tessera}
+spec:
+  selector: {app: ergo-tessera-head}
+  ports:
+    - {name: http, port: 8000, targetPort: 8000, protocol: TCP}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ergo-tessera-launch
+  namespace: llm-test
+  labels: {lane: ergo-tessera}
+data:
+  # Peer discovery: rank order is name-fixed [head, worker-a, worker-b,
+  # worker-c]. Each rank resolves the three OTHER members' headless
+  # Services (retries; publishNotReadyAddresses means DNS answers as soon
+  # as the pod object does) and emits the full ordered peers list,
+  # COMMA-separated (--peers is comma-separated; a space separator makes
+  # serve's parser print usage — fix ebce228, 2026-12-04). getent exits 2
+  # on NXDOMAIN, which would abort the retry loop under set -e, so every
+  # lookup is guarded with || true and judged by empty output (c97f1a5).
+  discover-peers.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    rank=${RANK:?RANK required (0-3)}
+    ns=${POD_NS:?downward API namespace required}
+    svcs=(ergo-tessera-head-rendezvous ergo-tessera-worker-a-rendezvous ergo-tessera-worker-b-rendezvous ergo-tessera-worker-c-rendezvous)
+    ips=()
+    for i in 0 1 2 3; do
+      if [ "$i" = "$rank" ]; then ips+=("${POD_IP:?downward API podIP required}"); continue; fi
+      ip=''
+      for attempt in $(seq 1 60); do
+        ip=$(getent ahostsv4 "${svcs[$i]}.$ns.svc.cluster.local" 2>/dev/null | awk 'NR==1{print $1; exit}') || true
+        [ -n "$ip" ] && break
+        sleep 10
+      done
+      [ -n "$ip" ] || { echo "peer ${svcs[$i]} never resolved" >&2; exit 1; }
+      ips+=("$ip")
+    done
+    # emit the full rank-ordered peers list, comma-separated, port 29600
+    joined=$(IFS=,; echo "${ips[*]}")
+    echo "$joined" | sed 's/,/:29600,/g; s/$/:29600/'
+  # Rank wrapper: gate on the pull receipt, align the join (rank >= 1
+  # probes rank 0's meet port until it answers — tessera's initial join
+  # patience is a hard-coded 10s, and a phase-shifted start burns it),
+  # then exec tesserax. The reclaim-vm-cache INIT (in each pod spec)
+  # already dropped node page cache before we got here.
+  launch-rank.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    rank=${RANK:?RANK required (0-3)}
+    model=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+    test -s /models/.ergo-tessera-download-complete.json || { echo "pull receipt missing" >&2; exit 1; }
+    test -s "$model/config.json" || { echo "model snapshot incomplete" >&2; exit 1; }
+    peers=$(/launch/discover-peers.sh)
+    echo "rank $rank: peers=$peers manifest=k4 sums=host moe=tp streaming=on reads=direct"
+    if [ "$rank" != "0" ]; then
+      head_ip=${peers%%,*}          # rank 0 is always first in the list
+      for i in $(seq 1 600); do
+        if (exec 3<>"/dev/tcp/$head_ip/29600") 2>/dev/null; then
+          exec 3>&- 3<&- || true
+          echo "rank $rank: rank 0 meet port is up after $i probe(s)"
+          break
+        fi
+        [ "$i" = "600" ] && { echo "rank 0 meet port never came up" >&2; exit 1; }
+        sleep 1
+      done
+    fi
+    export HF_HOME=/models/.cache/huggingface HF_HUB_OFFLINE=1 HOME=/cache
+    export TESSERA_READS=direct
+    # --allow-weight-streaming: TP=4 pins ~127 GiB/rank of experts; the
+    # pager pages cold experts between the pinned host set and the hot
+    # VRAM cache. NOTE: pinned + dense + KV + activations is TIGHT on
+    # 128 GB — if the engine OverBudgets here, the lever is a mixed-width
+    # manifest (K3/K2 experts), not more nodes.
+    exec tesserax --model "$model" serve \
+      --manifest k4 --served-model-name Amazon-Ergo \
+      --host 0.0.0.0 --port 8000 \
+      --rank "$rank" --peers "$peers" \
+      --moe tp --sums host \
+      --allow-weight-streaming \
+      --max-model-len 32768 --slots 2 --kv-dtype fp8 \
+      --kernel-cache /kernels
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ergo-tessera-head
+  namespace: llm-test
+  labels: {app: ergo-tessera-head, lane: ergo-tessera}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: ergo-tessera-head}
+  template:
+    metadata:
+      labels: {app: ergo-tessera-head, lane: ergo-tessera}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      # The tessera image ships NVRTC but no driver: libcuda.so.1 comes from
+      # the host via the NVIDIA container runtime (missing class = silent CPU
+      # fallback = plan OverBudget — the 2026-12-04 cutover crash).
+      runtimeClassName: nvidia-rdma
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {lane: ergo-tessera}
+              topologyKey: kubernetes.io/hostname
+      # RISK-0017: privileged VM-cache reclamation before the rank starts;
+      # bounded retry, fails closed below 115 GiB host-visible.
+      initContainers:
+        - name: reclaim-vm-cache
+          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${ERGO_MIN_AVAIL_GIB:-115} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: ERGO_MIN_AVAIL_GIB, value: "115"}
+          securityContext: {privileged: true}
+      containers:
+        - name: tesserax
+          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args: ["/launch/launch-rank.sh"]
+          ports:
+            - {name: http, containerPort: 8000, protocol: TCP}
+            - {name: meet, containerPort: 29600, protocol: TCP}
+          env:
+            - {name: RANK, value: "0"}
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: HOME, value: /cache}
+            - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 540   # 90m: first load compiles 64-layer/256-expert graphs into /kernels
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: kernels, mountPath: /kernels}
+            - {name: cache, mountPath: /cache}
+            - {name: launch, mountPath: /launch}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: kernels
+          persistentVolumeClaim: {claimName: tessera-kernel-cache}
+        - name: cache
+          emptyDir: {}
+        - name: launch
+          configMap: {name: ergo-tessera-launch, defaultMode: 0755}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ergo-tessera-worker-a
+  namespace: llm-test
+  labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: ergo-tessera-worker-a}
+  template:
+    metadata:
+      labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      runtimeClassName: nvidia-rdma
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {lane: ergo-tessera}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: reclaim-vm-cache
+          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${ERGO_MIN_AVAIL_GIB:-115} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: ERGO_MIN_AVAIL_GIB, value: "115"}
+          securityContext: {privileged: true}
+      containers:
+        - name: tesserax
+          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args: ["/launch/launch-rank.sh"]
+          ports:
+            - {name: meet, containerPort: 29600, protocol: TCP}
+          env:
+            - {name: RANK, value: "1"}
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: HOME, value: /cache}
+            - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+          resources:
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: kernels, mountPath: /kernels}
+            - {name: cache, mountPath: /cache}
+            - {name: launch, mountPath: /launch}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: kernels
+          persistentVolumeClaim: {claimName: tessera-kernel-cache}
+        - name: cache
+          emptyDir: {}
+        - name: launch
+          configMap: {name: ergo-tessera-launch, defaultMode: 0755}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ergo-tessera-worker-b
+  namespace: llm-test
+  labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: ergo-tessera-worker-b}
+  template:
+    metadata:
+      labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      runtimeClassName: nvidia-rdma
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {lane: ergo-tessera}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: reclaim-vm-cache
+          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${ERGO_MIN_AVAIL_GIB:-115} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: ERGO_MIN_AVAIL_GIB, value: "115"}
+          securityContext: {privileged: true}
+      containers:
+        - name: tesserax
+          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args: ["/launch/launch-rank.sh"]
+          ports:
+            - {name: meet, containerPort: 29600, protocol: TCP}
+          env:
+            - {name: RANK, value: "2"}
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: HOME, value: /cache}
+            - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+          resources:
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: kernels, mountPath: /kernels}
+            - {name: cache, mountPath: /cache}
+            - {name: launch, mountPath: /launch}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: kernels
+          persistentVolumeClaim: {claimName: tessera-kernel-cache}
+        - name: cache
+          emptyDir: {}
+        - name: launch
+          configMap: {name: ergo-tessera-launch, defaultMode: 0755}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ergo-tessera-worker-c
+  namespace: llm-test
+  labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: ergo-tessera-worker-c}
+  template:
+    metadata:
+      labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      runtimeClassName: nvidia-rdma
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {lane: ergo-tessera}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: reclaim-vm-cache
+          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${ERGO_MIN_AVAIL_GIB:-115} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: ERGO_MIN_AVAIL_GIB, value: "115"}
+          securityContext: {privileged: true}
+      containers:
+        - name: tesserax
+          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args: ["/launch/launch-rank.sh"]
+          ports:
+            - {name: meet, containerPort: 29600, protocol: TCP}
+          env:
+            - {name: RANK, value: "3"}
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: HOME, value: /cache}
+            - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+          resources:
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: kernels, mountPath: /kernels}
+            - {name: cache, mountPath: /cache}
+            - {name: launch, mountPath: /launch}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: kernels
+          persistentVolumeClaim: {claimName: tessera-kernel-cache}
+        - name: cache
+          emptyDir: {}
+        - name: launch
+          configMap: {name: ergo-tessera-launch, defaultMode: 0755}
