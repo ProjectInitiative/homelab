@@ -34,11 +34,13 @@ Ergo is 64 layers: L0 dense, L1–L63 MoE (256 routed experts top-8 sigmoid +
 Pulled profile: K4 experts + dense (31.8 GiB BF16) + DSpark drafter
 (1.7 GiB) ≈ **545 GiB disk**.
 
-**Disk ≠ residency.** TP=2 puts ~272 GiB/rank against a 128 GB box → the
-serving lane runs with `--allow-weight-streaming` (engine pages experts from
-the PVC). TP=4 (~135 GiB/rank) still needs it. A custom mixed-width manifest
-(K2 routed → ~80 GiB/rank) is the fallback; the resumable puller can layer
-k2/k3 expert files in later without re-pulling anything.
+**Disk ≠ residency.** TP=2 puts ~272 GiB/rank against a 128 GB box: this
+lane runs with `--allow-weight-streaming` (engine pages experts from the
+PVC). That FITS but pages constantly — upstream targets Ergo at **3-4
+sparks** ("four sparks (or three!)"); treat TP=2 as a plumbing smoke, not a
+serving config. TP=4 (~135 GiB/rank) still needs the flag. A custom
+mixed-width manifest (K2 routed → ~80 GiB/rank) is the fast fallback; the
+resumable puller can layer k2/k3 expert files in later without re-pulling.
 
 ## Immutable pins
 
@@ -93,10 +95,13 @@ kubectl -n llm-test patch job ergo-tessera-kernel-warm-v1 --type=merge -p '{"spe
 
 ## Watch items
 
-- **GPU init**: the flash crash-loop also showed "no GPU runtime is ready"
-  before the arch error killed it — if ergo logs the same warning past the
-  arch check, compare `nvidia-smi -L` in-pod vs tessera's CUDA device probe
-  (GB10 = sm_121).
+- **GPU init = runtimeClassName**: the tessera image has NO driver inside
+  (NVRTC only); libcuda.so.1 is injected by the NVIDIA container runtime.
+  Both serving Deployments set `runtimeClassName: nvidia-rdma` — without it
+  tessera silently falls back to the CPU backend and then OverBudgets (the
+  weight-streaming pager exists only on a device runner). This was the
+  2026-12-04 cutover crash; the flash lane's earlier "no GPU runtime is
+  ready" warning was the same missing class, not a GB10/sm_121 problem.
 - **ptxas budget**: 64-layer/256-expert graphs may OOM ptxas during first
   compile (upstream notes); `check-kernels` in the warm Job catches this
   before serving ever starts.
