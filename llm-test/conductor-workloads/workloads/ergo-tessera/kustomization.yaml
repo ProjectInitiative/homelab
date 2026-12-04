@@ -13,7 +13,7 @@ kind: Kustomization
 
 resources:
   - 05-model-pull.yaml
-  - 10-serving-tp2.yaml
+  - 10-serving-tp4.yaml
   - managed-workload.yaml
 # NOTE: tessera-kernel-cache PVC lives in the flash lane's kustomization
 # (07-kernel-cache-pvc.yaml, already Bound on the cluster). This lane mounts
