@@ -1,0 +1,275 @@
+# Amazon Ergo tessera TP=2 serving lane — PHASE 1 (TCP sums, no RDMA).
+#
+# Engine: tessera official image ghcr.io/kindlingai/tessera, pinned to the
+# `main`-tag multi-arch index digest (built 2026-12-04 from 9f07a86c, v0.5.8).
+# Ergo is natively supported: config.json is model_type: ergo /
+# ErgoForCausalLM, root-level keys — the ergo arch (family/ergo/mod.rs,
+# #1619/#1660/#1728) parses and streams the exlr8 K4 experts directly.
+# (GLM-5.3-Flash is NOT tessera-loadable: its glm5_next wrapper config has
+# no arch match anywhere in upstream — the flash lane pivot note.)
+#
+# Rank mechanics (frontend/serve/src/ranks.rs): every rank runs the same
+# tesserax serve with `--rank N --peers <all addrs in rank order, COMMA
+# separated>`; rank 0 binds HTTP, ranks >=1 follow. --sums host (TCP) needs
+# no fabric flags; phase 2 upgrades to --sums arx --verbs for RoCE.
+#
+# NO IPs OR PORTS IN CONFIG: each rank resolves its peer through a per-role
+# headless Service (publishNotReadyAddresses) and gets its own IP from the
+# downward API. Rank identity is fixed by role: head=rank 0, worker=rank 1.
+# Conductor's DeploymentSet machine ALWAYS starts workers before the head
+# (PhaseStartingWorkers -> PhaseStartingHead; startOrder only orders workers
+# among themselves), so peer discovery lives INSIDE the main container — the
+# worker pod satisfies ContainersRunning while its discovery loop spins, the
+# head is then created, and the ranks meet. Three hard-won fixes live in this
+# file: discovery-not-init (2026-12-04), comma peers, getent NXDOMAIN guard.
+#
+# Sizing: Ergo K4-only disk ≈ 545 GiB; TP=2 residency ≈ 272 GiB routed+dense
+# per rank — well inside 128 GB? NO: 272 > 128. TP=2 REQUIRES
+# --allow-weight-streaming (engine pages expert weights from /models).
+# Startup budget is generous: first load compiles 64-layer/256-expert graphs
+# (ptxas) into the shared tessera-kernel-cache PVC.
+#
+# desiredState is RUNTIME-ONLY (operator policy 2026-11-11): never in Git;
+# the ManagedWorkload (managed-workload.yaml) registers the lane STANDBY.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ergo-tessera-head-rendezvous
+  namespace: llm-test
+  labels: {lane: ergo-tessera}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: ergo-tessera-head}
+  ports:
+    - {name: meet, port: 29600, targetPort: 29600, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ergo-tessera-worker-rendezvous
+  namespace: llm-test
+  labels: {lane: ergo-tessera}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: ergo-tessera-worker}
+  ports:
+    - {name: meet, port: 29600, targetPort: 29600, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ergo-tessera-api
+  namespace: llm-test
+  labels: {lane: ergo-tessera}
+spec:
+  selector: {app: ergo-tessera-head}
+  ports:
+    - {name: http, port: 8000, targetPort: 8000, protocol: TCP}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ergo-tessera-launch
+  namespace: llm-test
+  labels: {lane: ergo-tessera}
+data:
+  # Peer discovery: no IPs in config. Own IP from the downward API; peer IP
+  # from its role's headless rendezvous Service (retries — the peer pod may
+  # not exist yet; publishNotReadyAddresses means DNS answers as soon as the
+  # pod object does). Emits the full rank-ordered peers list.
+  discover-peers.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    role=${1:?role required: head or worker}
+    own=${POD_IP:?downward API podIP required}
+    ns=${POD_NS:?downward API namespace required}
+    if [ "$role" = head ]; then peer_svc=ergo-tessera-worker-rendezvous; else peer_svc=ergo-tessera-head-rendezvous; fi
+    # Single-replica peers: first A record is the peer. Retry ~10 min for
+    # pod-object creation. NOTE: getent exits 2 on NXDOMAIN — with set -e
+    # that would abort the loop on the first miss (worker starts before head
+    # exists), so every lookup is guarded with || true and judged by empty
+    # output (fix c97f1a5, 2026-12-04).
+    peer=''
+    for i in $(seq 1 60); do
+      peer=$(getent ahostsv4 "$peer_svc.$ns.svc.cluster.local" 2>/dev/null | awk 'NR==1{print $1; exit}') || true
+      [ -n "$peer" ] && break
+      sleep 10
+    done
+    [ -n "$peer" ] || { echo "peer $peer_svc never resolved" >&2; exit 1; }
+    # Rank order is role-fixed: head=0, worker=1 -> [head, worker].
+    # --peers is COMMA-separated (tesserax usage: <ip:port>,...) — a space
+    # separator makes serve's arg parser treat the second address as an
+    # unknown flag and print usage (fix ebce228, 2026-12-04).
+    if [ "$role" = head ]; then printf '%s:29600,%s:29600\n' "$own" "$peer"; else printf '%s:29600,%s:29600\n' "$peer" "$own"; fi
+  # Rank wrapper: gate on the pull receipt, then exec tesserax with the
+  # discovered peers. Same model/manifest flags on both ranks.
+  launch-rank.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    role=${1:?role required: head or worker}
+    if [ "$role" = head ]; then rank=0; else rank=1; fi
+    model=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+    test -s /models/.ergo-tessera-download-complete.json || { echo "pull receipt missing" >&2; exit 1; }
+    test -s "$model/config.json" || { echo "model snapshot incomplete" >&2; exit 1; }
+    # Peer discovery is deliberately IN this wrapper, NOT an init container:
+    # the pod must be Running (readyGate ContainersRunning) while the peer
+    # may not exist yet — Conductor only creates the head after the worker
+    # readyGate is satisfied (fix 72bef25, 2026-12-04). discover-peers.sh
+    # retries ~10 min; exiting lets the kubelet restart the container and
+    # the retry window resets (crash-loop stays visible in pod events).
+    peers=$(/launch/discover-peers.sh "$role")
+    echo "rank $rank ($role): peers=$peers manifest=k4 sums=host moe=tp streaming=on"
+    export HF_HOME=/models/.cache/huggingface HF_HUB_OFFLINE=1 HOME=/cache
+    # --allow-weight-streaming: TP=2 residency (~272 GiB routed + dense per
+    # rank) exceeds the 128 GB box — the engine pages experts from /models.
+    exec tesserax --model "$model" serve \
+      --manifest k4 --served-model-name Amazon-Ergo \
+      --host 0.0.0.0 --port 8000 \
+      --rank "$rank" --peers "$peers" \
+      --moe tp --sums host \
+      --allow-weight-streaming \
+      --max-model-len 32768 --slots 2 --kv-dtype fp8 \
+      --kernel-cache /kernels
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ergo-tessera-worker
+  namespace: llm-test
+  labels: {app: ergo-tessera-worker, lane: ergo-tessera}
+spec:
+  # Conductor owns replicas (see 02-serving note in glm53-flash-1104).
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: ergo-tessera-worker}
+  template:
+    metadata:
+      labels: {app: ergo-tessera-worker, lane: ergo-tessera}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {lane: ergo-tessera}
+              topologyKey: kubernetes.io/hostname
+      # NO init container for peer discovery: see ConfigMap header. Discovery
+      # happens inside the main container (launch-rank.sh retries ~10 min).
+      containers:
+        - name: tesserax
+          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args: ["/launch/launch-rank.sh worker"]
+          ports:
+            - {name: meet, containerPort: 29600, protocol: TCP}
+          env:
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: HOME, value: /cache}
+            - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+          resources:
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: kernels, mountPath: /kernels}
+            - {name: cache, mountPath: /cache}
+            - {name: peers, mountPath: /run/tessera}
+            - {name: launch, mountPath: /launch}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: kernels
+          persistentVolumeClaim: {claimName: tessera-kernel-cache}
+        - name: cache
+          emptyDir: {}
+        - name: peers
+          emptyDir: {}
+        - name: launch
+          configMap: {name: ergo-tessera-launch, defaultMode: 0755}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ergo-tessera-head
+  namespace: llm-test
+  labels: {app: ergo-tessera-head, lane: ergo-tessera}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: ergo-tessera-head}
+  template:
+    metadata:
+      labels: {app: ergo-tessera-head, lane: ergo-tessera}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {lane: ergo-tessera}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: tesserax
+          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          imagePullPolicy: IfNotPresent
+          # Same wrapper as the worker: rank 0 discovers its peer (the worker
+          # pod exists by now — Conductor started it first), then serves.
+          command: ["/bin/bash", "-ec"]
+          args: ["/launch/launch-rank.sh head"]
+          ports:
+            - {name: http, containerPort: 8000, protocol: TCP}
+            - {name: meet, containerPort: 29600, protocol: TCP}
+          env:
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: HOME, value: /cache}
+            - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 540   # 90m: first load compiles 64-layer/256-expert graphs into /kernels
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: kernels, mountPath: /kernels}
+            - {name: cache, mountPath: /cache}
+            - {name: peers, mountPath: /run/tessera}
+            - {name: launch, mountPath: /launch}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: kernels
+          persistentVolumeClaim: {claimName: tessera-kernel-cache}
+        - name: cache
+          emptyDir: {}
+        - name: peers
+          emptyDir: {}
+        - name: launch
+          configMap: {name: ergo-tessera-launch, defaultMode: 0755}

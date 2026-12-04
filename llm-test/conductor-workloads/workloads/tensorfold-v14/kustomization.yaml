@@ -6,4 +6,9 @@ resources:
   - 04-tensorfold-v14-checksums.yaml
   - 05-tensorfold-v14-download.yaml
   - 12-tensorfold-v14-glm53.yaml
-  - 13-gcache-mount-probe.yaml
+  # 13-gcache-mount-probe.yaml REMOVED 2026-12-04: it was a mount diagnostic
+  # against the LEGACY model-cache PVC (everything lives on
+  # model-cache-ephemeral-v2 now), one pod hung in ContainerCreating on
+  # sextant, and as an Argo-managed Job it recreated itself every ~20 min
+  # (complete, ttl 300s, re-sync). Nothing gates on it. If a mount check is
+  # ever needed again, run it as a one-shot manual Job, not a kustomized one.

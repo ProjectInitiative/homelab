@@ -1,0 +1,56 @@
+# Conductor registration for the Amazon Ergo tessera TP=2 lane.
+# Registered STANDBY at priority 70 (below 1104's 90 and 1104-b's 80): it
+# never preempts the production lanes; promote to Resident via SSA
+# (ops-intent field manager) only after the manual smoke passes.
+# desiredState is RUNTIME-ONLY (operator policy 2026-11-11): never in Git.
+# Startup grace is generous: first load compiles 64-layer/256-expert kernels
+# into the shared kernel cache AND pages weights (--allow-weight-streaming);
+# later starts are warm.
+apiVersion: conductor.projectinitiative.io/v1alpha1
+kind: ManagedWorkload
+metadata:
+  name: ergo-tessera
+  namespace: llm-test
+  labels:
+    lane: ergo-tessera
+spec:
+  poolRef: dgx-spark
+  priority: 70
+  driver:
+    type: DeploymentSet
+    deploymentSet:
+      recoveryPolicy: RecreateTogether
+      startupGracePeriod: 120m
+      placement:
+        mode: bestRoute
+      members:
+        # Conductor's DeploymentSet machine ALWAYS starts workers before the
+        # head (PhaseStartingWorkers -> PhaseStartingHead; startOrder only
+        # orders workers among themselves — verified in
+        # scheduler/pkg/controller/workload.go, 2026-12-04). So the worker
+        # must reach its readyGate WITHOUT any head-side dependency: peer
+        # discovery is a retry loop inside the worker's main container, not
+        # an init container, so the pod satisfies ContainersRunning while the
+        # discovery loop is still spinning. The head then gets created and
+        # the two ranks meet.
+        - name: ergo-tessera-worker
+          role: worker
+          startOrder: 10
+          stopOrder: 20
+          replicas: 1
+          readyGate: ContainersRunning
+        - name: ergo-tessera-head
+          role: head
+          startOrder: 10
+          stopOrder: 20
+          replicas: 1
+          readyGate: ContainersRunning
+  qualification:
+    serviceName: dgx-spark-backend
+    path: /health
+    port: 8000
+    timeout: 90m
+  routing:
+    serviceName: dgx-spark-backend
+    selector:
+      serving.homelab.io/alias: dgx-spark
