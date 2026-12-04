@@ -1,0 +1,121 @@
+# One-off manual trigger: pull the K3 expert files for the ergo-tessera TP=4
+# lane. NOT in the kustomization; the operator applies it by hand.
+#
+#   kubectl apply -f llm-test/conductor-workloads/workloads/ergo-tessera/05b-model-pull-k3.yaml
+#   kubectl -n llm-test logs -f job/ergo-tessera-k3-pull-manual-v1
+#
+# WHY k3: nobody upstream runs full-K4 Ergo on 4 sparks — the working
+# community configuration is ~3 bpw (~400 GB total; dealign.ai measured
+# 30-50 tok/s decode, ~1800 tok/s prefill). The k3 manifest resolves routed
+# experts at K3 (63 files, ~381 GiB), shared expert from the K4 files we
+# already have, plus dense + drafter + indexes (already local). Per-rank at
+# TP=4: ~105 GB of weights against ~117 GB usable — real KV/activation
+# headroom, unlike full-K4 (~126 GB/rank: over the line, the configuration
+# that killed a node on 2026-12-04).
+#
+# Resumable .part semantics; per-file sha256 against hashes/SHA256SUMS;
+# receipt at /models/.ergo-tessera-k3-complete.json gates the serving lane.
+# ~1.8h at the 62.5 MB/s WAN cap.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-tessera-k3-pull-manual-v1
+  namespace: llm-test
+  labels:
+    app: ergo-tessera-k3-pull
+    lane: ergo-tessera
+    purpose: k3-expert-pull
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 28800
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      labels:
+        app: ergo-tessera-k3-pull
+        lane: ergo-tessera
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      nodeSelector: {kubernetes.io/hostname: chronometer}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: puller
+          image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              repo=kindlingai/amazon-ergo-exlr8-k2-k3-k4
+              rev=b80b78b09a996972c7fe2a2900161cc4e1a27d84
+              snap=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/$rev
+              marker=/models/.ergo-tessera-k3-complete.json
+              # Gate on the k4 receipt: shared expert + dense + drafter + indexes
+              # live in the files we already pulled.
+              test -s /models/.ergo-tessera-download-complete.json || { echo "k4 receipt missing; run the base pull first" >&2; exit 1; }
+              mkdir -p "$snap/experts" "$snap/hashes"
+              cd /download
+              hf download "$repo" \
+                --revision "$rev" \
+                --include 'experts/*.k3.safetensors' \
+                --include 'hashes/*' \
+                --local-dir /download/raw 2>&1 | tail -2
+              # Flatten the HF cache layout into the snapshot (same as base pull).
+              find /download/raw -type f ! -name '*.part' | while read -r f; do
+                rel=${f#/download/raw/}
+                case "$rel" in
+                  *.safetensors) dest="$snap/$rel" ;;
+                  *) dest="$snap/$rel" ;;
+                esac
+                mkdir -p "$(dirname "$dest")"
+                [ -s "$dest" ] || mv "$f" "$dest"
+              done
+              python3 - << 'PY'
+              import hashlib, json, pathlib, sys
+              root = pathlib.Path("/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84")
+              marker = pathlib.Path("/models/.ergo-tessera-k3-complete.json")
+              k3 = sorted((root / "experts").glob("*.k3.safetensors"))
+              if len(k3) != 63:
+                  sys.exit(f"expected 63 k3 expert files, found {len(k3)}")
+              hashes = list((root / "hashes").glob("*.sha256"))
+              verified = 0
+              for h in hashes:
+                  target = root / h.relative_to(root / "hashes").with_suffix("")
+                  if not target.is_file() or ".k3." not in target.name:
+                      continue
+                  want = h.read_text().split()[0]
+                  got = hashlib.sha256(target.read_bytes()).hexdigest()
+                  if got != want:
+                      sys.exit(f"hash mismatch: {target.name}")
+                  verified += 1
+              if verified < 63:
+                  sys.exit(f"verified only {verified} k3 hashes; expected >= 63")
+              receipt = {
+                  "profile": "k3 routed experts addendum (shared@k4 + dense + drafter + indexes from base pull)",
+                  "k3_expert_files": len(k3),
+                  "k3_hashes_verified": verified,
+                  "note": "k3 manifest: routed@k3, shared@k4 - the ~3bpw community config for 4 sparks",
+              }
+              marker.write_text(json.dumps(receipt, indent=2) + "\n")
+              print(f"k3 addendum complete: {len(k3)} experts, {verified} hashes verified", flush=True)
+              PY
+              echo "k3 pull complete: $marker"
+          env:
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            - {name: HF_HUB_OFFLINE, value: "0"}
+          resources:
+            requests: {cpu: "500m", memory: 1Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            - {name: download, mountPath: /download}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: model-cache-ephemeral-v2
+        - name: download
+          emptyDir:
+            sizeLimit: 450Gi

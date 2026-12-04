@@ -78,7 +78,7 @@ spec:
           volumeMounts: []
       containers:
         - name: tesserax
-          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
+          image: ghcr.io/kindlingai/tessera@sha256:1898b25623eb87ef256570cc46909972b26a005a4706faa9c022555b8bd80871
           imagePullPolicy: IfNotPresent
           env:
             - {name: HF_HOME, value: /models/.cache/huggingface}
@@ -90,7 +90,7 @@ spec:
             - |
               set -euo pipefail
               # Same pull receipt the serving lane will gate on.
-              test -s /models/.ergo-tessera-download-complete.json
+              test -s /models/.ergo-tessera-k3-complete.json
               model=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
               test -s "$model/config.json"
               export HOME=/tmp
@@ -103,7 +103,7 @@ spec:
               # TESSERA_KERNEL_CACHE. Direct --model path (no ergo recipe dir
               # upstream yet); same flags the serving lane uses minus ranks.
               tesserax --model "$model" serve \
-                --manifest k4 --served-model-name Amazon-Ergo \
+                --manifest k3 --served-model-name Amazon-Ergo --draft auto \
                 --host 127.0.0.1 --port 18080 --port-file /tmp/port \
                 --allow-weight-streaming \
                 --max-model-len 8192 --slots 1 --kv-dtype fp8 \
