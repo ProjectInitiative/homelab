@@ -90,7 +90,7 @@ workers wait for it — bounded probe, then exec.
 1. Confirm the nodes are healthy after the 2026-12-04 incident (sextant
    rebooted; chronometer flapped): `kubectl get nodes` with the Ready
    condition, all four DGX nodes True and stable.
-2. Pull the k3 expert files (manual Job, ~1.8h; resumable):
+2. Pull the k3 expert files (manual Job, ~1.1h at the 100 MB/s cap; resumable):
 
 ```bash
 kubectl apply -f llm-test/conductor-workloads/workloads/ergo-tessera/05b-model-pull-k3.yaml
