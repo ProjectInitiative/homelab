@@ -12,5 +12,6 @@ kind: Kustomization
 
 resources:
   - 05-model-pull.yaml
+  - 07-kernel-cache-pvc.yaml
   - 10-serving-tp2.yaml
   - managed-workload.yaml

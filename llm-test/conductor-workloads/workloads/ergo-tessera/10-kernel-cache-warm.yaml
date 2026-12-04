@@ -23,19 +23,6 @@
 #   kubectl -n llm-test patch job ergo-tessera-kernel-warm-v1 --type=merge -p '{"spec":{"suspend":false}}'
 #   kubectl -n llm-test logs -f job/ergo-tessera-kernel-warm-v1
 ---
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: tessera-kernel-cache
-  namespace: llm-test
-  labels: {lane: ergo-tessera}
-spec:
-  accessModes: [ReadWriteMany]
-  resources:
-    requests:
-      storage: 40Gi
-  storageClassName: juicefs-rwx   # same RWX fabric as model-cache
----
 apiVersion: batch/v1
 kind: Job
 metadata:
