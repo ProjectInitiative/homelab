@@ -15,7 +15,7 @@
 # Uses the same puller.py as the base pull (PULL_MODELS env pattern).
 # Resumable .part semantics; per-file sha256 against the LOCAL hashes/
 # (already pulled); receipt at /models/.ergo-tessera-k3-complete.json
-# gates the serving ranks. ~1.8h at the 62.5 MB/s WAN cap.
+# gates the serving ranks. ~1.1h at the 100 MB/s (80% of gigabit) cap.
 ---
 apiVersion: batch/v1
 kind: Job
@@ -47,8 +47,8 @@ spec:
           imagePullPolicy: IfNotPresent
           env:
             - {name: HF_HOME, value: /models/.cache/huggingface}
-            # 62.5 MB/s cap, same as the base pull: 381 GiB is ~1.8h.
-            - {name: RATE, value: "62500000"}
+            # 100 MB/s cap = 80% of the gigabit WAN link: 381 GiB is ~1.1h.
+            - {name: RATE, value: "100000000"}
             - {name: MAX_FILE_WORKERS, value: "6"}
             - {name: MAX_REPO_WORKERS, value: "1"}
             - {name: PROGRESS_INTERVAL, value: "30"}
