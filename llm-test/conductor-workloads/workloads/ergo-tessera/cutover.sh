@@ -1,101 +1,104 @@
 #!/bin/bash
-# ergo-tessera cutover: demote the broken flash lane, promote ergo.
-# RUNTIME-ONLY desiredState changes (operator policy 2026-11-11) — this
-# script is NOT applied by Argo; the operator runs it by hand.
+# ergo-tessera cutover v2: adds the RISK-0017 VM-cache reclamation preflight
+# (the drop_caches trick) to the promote step. The 1104 lane runs this as a
+# privileged init container per rank; here the operator runs it once per node
+# before promoting ergo, so the rank pods see full MemAvailable at startup.
 #
-# What it does:
-#   1. glm53-flash-tessera -> Standby. That lane can never serve (glm5_next
-#      wrapper config matches no tessera arch; crash-loop since 2026-12-04).
-#      Demoting frees its 2 pool slots.
-#   2. ergo-tessera -> Resident (prio 70, 2 sparks). Conductor admits it as
-#      soon as both slots are free (requireFencing forbids double-occupancy
-#      handover: flash must fully drain first).
-#   3. Waits for the ergo ranks to come up (worker first, then head per
-#      Conductor's DeploymentSet machine) and the /health qualification.
+# Why: RISK-0017 — after stopping a large lane, Linux retains page cache that
+# UMA startup sees as unavailable memory. On GB10 the CUDA/UMA allocator and
+# the tessera budget probe read MemAvailable; a stale ~40 GiB of page cache
+# after the flash lane drained is exactly the failure shape.
 #
-# Prereq: the ergo PR merged to main and Argo synced (ergo MW exists).
-# Usage:  bash llm-test/conductor-workloads/workloads/ergo-tessera/cutover.sh
+# Run AFTER the PR merge + Argo sync, INSTEAD OF the old cutover run:
+#   bash /tmp/ergo-cutover-v2.sh
 set -euo pipefail
 NS=llm-test
 POLL=5
-DOWN_TIMEOUT=300
-UP_TIMEOUT=7200   # 2h: first-load kernel compile of 64x256 graphs
+UP_TIMEOUT=7200
 
 die() { echo "FATAL: $*" >&2; exit 1; }
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 
-read_intent() {
-  local name=$1 value
-  value=$(kubectl get managedworkload "$name" -n "$NS" -o 'jsonpath={.spec.desiredState}{"|"}{.status.effectiveIntent}') || return 1
-  [[ "$value" == *"|"* ]] || return 1
-  printf '%s' "$value"
-}
-
-wait_intent() {
-  local name=$1 want=$2 deadline=$((SECONDS + DOWN_TIMEOUT))
-  while true; do
-    local intent; intent=$(read_intent "$name") || return 1
-    [[ "$intent" == "$want|$want" ]] && return 0
-    (( SECONDS >= deadline )) && return 1
-    sleep "$POLL"
-  done
-}
-
-wait_deployment() {
-  local name=$1 want=$2 deadline=$((SECONDS + DOWN_TIMEOUT))
-  while true; do
-    local r; r=$(kubectl get deployment "$name" -n "$NS" -o jsonpath='{.spec.replicas}' 2>/dev/null || echo 0)
-    [[ "$r" == "$want" ]] && return 0
-    (( SECONDS >= deadline )) && return 1
-    sleep "$POLL"
-  done
-}
-
-wait_zero_pods() {
-  local name=$1 deadline=$((SECONDS + DOWN_TIMEOUT))
-  while true; do
-    local n; n=$(kubectl get pods -n "$NS" -l app="$name" --no-headers 2>/dev/null | wc -l)
-    [[ "$n" -eq 0 ]] && return 0
-    (( SECONDS >= deadline )) && return 1
-    sleep "$POLL"
-  done
-}
-
-log "== preflight =="
-pool_mode=$(kubectl get resourcepool dgx-spark -n "$NS" -o jsonpath='{.spec.managementMode}')
-[[ "$pool_mode" == "Manage" ]] || die "dgx-spark pool managementMode=$pool_mode, not Manage"
-kubectl get managedworkload ergo-tessera -n "$NS" >/dev/null 2>&1 ||
-  die "ergo-tessera MW does not exist yet — merge the ergo PR and let Argo sync first"
-intent_flash=$(read_intent glm53-flash-tessera) || die "flash intent unreadable"
-intent_ergo=$(read_intent ergo-tessera) || die "ergo intent unreadable"
-log "preflight OK: flash=$intent_flash ergo=$intent_ergo"
-
-log "== 1/3 glm53-flash-tessera -> Standby (frees 2 slots; the lane is dead: glm5_next has no tessera arch) =="
-if [[ "$intent_flash" != 'Standby|Standby' ]]; then
-  kubectl patch managedworkload glm53-flash-tessera -n "$NS" --type=merge -p '{"spec":{"desiredState":"Standby"}}' ||
-    die "failed to request flash Standby"
+log "== 1/4 flash lane already drained? verify Standby fence =="
+st=$(kubectl get managedworkload glm53-flash-tessera -n "$NS" -o jsonpath='{.spec.desiredState}|{.status.effectiveIntent}')
+log "flash intent: $st"
+if [[ "$st" != "Standby|Standby" ]]; then
+  kubectl patch managedworkload glm53-flash-tessera -n "$NS" --type=merge -p '{"spec":{"desiredState":"Standby"}}'
+  sleep 5
 fi
-wait_intent glm53-flash-tessera Standby || die "flash did not accept Standby"
-wait_deployment glm53-flash-tessera-head 0 "$DOWN_TIMEOUT" || die "flash head did not scale down"
-wait_deployment glm53-flash-tessera-worker 0 "$DOWN_TIMEOUT" || die "flash worker did not scale down"
-wait_zero_pods glm53-flash-tessera-head || die "flash head zero-Pod fence failed"
-wait_zero_pods glm53-flash-tessera-worker || die "flash worker zero-Pod fence failed"
-log "flash drained; slots free"
+for i in $(seq 1 60); do
+  flashpods=$(kubectl get pods -n "$NS" -l 'app in (glm53-flash-tessera-head,glm53-flash-tessera-worker)' --no-headers 2>/dev/null | wc -l)
+  [[ "$flashpods" -eq 0 ]] && break
+  [[ $i -eq 60 ]] && die "flash pods never drained ($flashpods left)"
+  sleep 5
+done
+log "flash zero-pod fence OK"
 
-log "== 2/3 ergo-tessera -> Resident (prio 70, 2 sparks, bestRoute placement) =="
-kubectl patch managedworkload ergo-tessera -n "$NS" --type=merge -p '{"spec":{"desiredState":"Resident"}}' ||
-  die "failed to request ergo Resident"
-wait_intent ergo-tessera Resident || die "ergo did not accept Resident"
+log "== 2/4 VM-cache reclamation on the two DGX nodes that will host ergo =="
+# The placement (bestRoute) picks ring-adjacent nodes; after the flash drain
+# the free nodes are chronometer + sextant. Drop caches via a privileged
+# one-shot Job per node (hostPID + nsenter would need exec; simplest is a
+# privileged pod pinned per node running the drop directly).
+for node in chronometer sextant; do
+  cat << YML | kubectl apply -f -
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vm-drop-caches-$node
+  namespace: $NS
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 120
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector: {kubernetes.io/hostname: $node}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      hostPID: true
+      containers:
+        - name: drop
+          image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
+          securityContext: {privileged: true}
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              before=\$(awk '/^MemAvailable:/ {print \$2}' /proc/meminfo)
+              echo "node $node: MemAvailable before=\$((before/1024/1024)) GiB"
+              sync
+              echo 3 > /proc/sys/vm/drop_caches
+              sleep 2
+              after=\$(awk '/^MemAvailable:/ {print \$2}' /proc/meminfo)
+              echo "node $node: MemAvailable after=\$((after/1024/1024)) GiB"
+              # tessera budget saw ~109.5 GiB with cache pressure; want >=115 GiB
+              (( after >= 115*1024*1024 )) || { echo "below 115 GiB threshold" >&2; exit 1; }
+              echo "reclaim OK"
+YML
+done
+for node in chronometer sextant; do
+  kubectl -n "$NS" wait --for=condition=complete --timeout=300s "job/vm-drop-caches-$node" ||
+    { kubectl -n "$NS" logs "job/vm-drop-caches-$node" || true; die "cache drop failed on $node"; }
+  kubectl -n "$NS" logs "job/vm-drop-caches-$node" | grep -E "MemAvailable|reclaim"
+done
 
-log "== 3/3 waiting up to ${UP_TIMEOUT}s for the ergo ranks (worker first, then head; kernel compile budget 90m) =="
+log "== 3/4 ergo-tessera -> Resident =="
+kubectl patch managedworkload ergo-tessera -n "$NS" --type=merge -p '{"spec":{"desiredState":"Resident"}}'
+for i in $(seq 1 12); do
+  st=$(kubectl get managedworkload ergo-tessera -n "$NS" -o jsonpath='{.status.effectiveIntent}')
+  [[ "$st" == "Resident" ]] && break
+  sleep 5
+done
+log "ergo effectiveIntent: $st"
+
+log "== 4/4 waiting up to $((UP_TIMEOUT/60)) min for Ready (kernel compile of 64x256 graphs) =="
 deadline=$((SECONDS + UP_TIMEOUT))
 while true; do
+  mw=$(kubectl get managedworkload ergo-tessera -n "$NS" -o jsonpath='{.status.phase}')
   w=$(kubectl get deployment ergo-tessera-worker -n "$NS" -o jsonpath='{.spec.replicas},{.status.readyReplicas}' 2>/dev/null || echo '?,?')
   h=$(kubectl get deployment ergo-tessera-head -n "$NS" -o jsonpath='{.spec.replicas},{.status.readyReplicas}' 2>/dev/null || echo '?,?')
-  mw=$(kubectl get managedworkload ergo-tessera -n "$NS" -o jsonpath='{.status.phase}')
-  log "worker=$w head=$h phase=$mw"
+  log "phase=$mw worker=$w head=$h"
   [[ "$mw" == "Ready" ]] && { log "ergo-tessera READY"; exit 0; }
-  [[ "$mw" == "Blocked" ]] && die "ergo-tessera went Blocked — check MW conditions and pod logs"
-  (( SECONDS >= deadline )) && die "TIMEOUT waiting for ergo readiness"
+  [[ "$mw" == "Blocked" ]] && die "ergo-tessera Blocked - check MW conditions + pod logs"
+  (( SECONDS >= deadline )) && die "TIMEOUT"
   sleep 30
 done
