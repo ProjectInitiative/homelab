@@ -1,0 +1,18 @@
+# Shared kernel cache for tessera serving lanes (flash TP2 now, ergo TP4 later).
+# Compiled CUDA plans are per (model, arch, TP) but the cache format is
+# content-addressed, so one RWX volume serves every lane. First lane load
+# compiles (slow); every later start on any spark node is warm.
+# Lives in the flash lane's kustomization (the first serving lane); ergo's
+# warm job references the same PVC by name.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tessera-kernel-cache
+  namespace: llm-test
+  labels: {lane: glm53-flash-tessera}
+spec:
+  accessModes: [ReadWriteMany]
+  resources:
+    requests:
+      storage: 40Gi
+  storageClassName: juicefs-cache-sc

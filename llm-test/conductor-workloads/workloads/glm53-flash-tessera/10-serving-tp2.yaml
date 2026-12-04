@@ -174,7 +174,7 @@ spec:
         - name: peers
           emptyDir: {}
         - name: launch
-          configMap: {name: glm53-flash-tessera-launch}
+          configMap: {name: glm53-flash-tessera-launch, defaultMode: 0755}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -254,4 +254,4 @@ spec:
         - name: peers
           emptyDir: {}
         - name: launch
-          configMap: {name: glm53-flash-tessera-launch}
+          configMap: {name: glm53-flash-tessera-launch, defaultMode: 0755}
