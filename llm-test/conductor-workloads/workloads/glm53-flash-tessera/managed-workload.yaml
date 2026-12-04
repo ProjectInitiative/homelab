@@ -25,14 +25,19 @@ spec:
       members:
         - name: glm53-flash-tessera-worker
           role: worker
-          startOrder: 10
-          stopOrder: 20
-          replicas: 1
-          readyGate: ContainersRunning
-        - name: glm53-flash-tessera-head
-          role: head
           startOrder: 20
           stopOrder: 10
+          replicas: 1
+          readyGate: ContainersRunning
+        # HEAD FIRST: tessera rank 0 is the rendezvous anchor — it binds its
+        # meet port and waits (REJOIN 1h) for peers, while rank 1's init needs
+        # rank 0's pod IP to exist in DNS. The TensorFold worker-first order
+        # deadlocks here (worker init can't resolve a head that Conductor
+        # won't create until the worker is Ready). Stop order mirrors it.
+        - name: glm53-flash-tessera-head
+          role: head
+          startOrder: 10
+          stopOrder: 20
           replicas: 1
           readyGate: DeploymentAvailable
   qualification:
