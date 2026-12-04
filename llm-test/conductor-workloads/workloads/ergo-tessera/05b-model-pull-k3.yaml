@@ -71,7 +71,28 @@ spec:
               marker=/models/.ergo-tessera-k3-complete.json
               rm -f "$marker"
               test -s /models/.ergo-tessera-download-complete.json || { echo "k4 receipt missing; run the base pull first" >&2; exit 1; }
-              python3 /opt/puller/puller.py
+              # Stall watchdog: the puller has no per-request timeout, and a
+              # flaky WAN path can hang its sockets at rate=0 forever
+              # (observed twice, 2026-12-04). Run it in the background and
+              # kill it if no .part bytes are written for 5 minutes: the
+              # container exits nonzero, OnFailure restarts it, and the
+              # resume continues from the last written byte.
+              python3 /opt/puller/puller.py &
+              puller_pid=$!
+              while kill -0 "$puller_pid" 2>/dev/null; do
+                sleep 30
+                # No .part files left = puller is finishing/verifying; leave it alone.
+                parts=$(find "$snap/experts" -maxdepth 1 -name '*.part' 2>/dev/null | wc -l)
+                [ "$parts" -gt 0 ] || continue
+                newest=$(find "$snap/experts" -maxdepth 1 -name '*.part' -newermt '-320 seconds' 2>/dev/null | head -1)
+                if [ -z "$newest" ]; then
+                  echo "[watchdog] no .part writes for 5+ minutes; killing puller for restart+resume" >&2
+                  kill -9 "$puller_pid" 2>/dev/null || true
+                  wait "$puller_pid" 2>/dev/null || true
+                  exit 1
+                fi
+              done
+              wait "$puller_pid"
               python3 - "$snap" "$marker" <<'PY'
               import hashlib, json, pathlib, sys
               root, marker = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
