@@ -78,37 +78,40 @@ spec:
           volumeMounts: []
       containers:
         - name: tesserax
-          image: registry.taildeab2.ts.net/homelab/tessera-cli:v0.4.18@sha256:TESSERA_IMAGE_DIGEST
+          image: ghcr.io/kindlingai/tessera@sha256:9477ef8077e02db50b4285d2f4feef4f6e5f1bca9f4cdea5681620189c66ab5b
           imagePullPolicy: IfNotPresent
           env:
             - {name: HF_HOME, value: /models/.cache/huggingface}
             - {name: HF_HUB_OFFLINE, value: "1"}
+            - {name: HOME, value: /tmp}
             - {name: TESSERA_KERNEL_CACHE, value: /kernels}
-            # Offline-proofing: refuse to silently fall back to a slow path.
-            - {name: TESSERA_PROFILE, value: "0"}
           command: ["/bin/bash", "-ec"]
           args:
             - |
               set -euo pipefail
               # Same pull receipt the serving lane will gate on.
               test -s /models/.ergo-tessera-download-complete.json
+              model=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+              test -s "$model/config.json"
+              export HOME=/tmp
               # Offline compile of every planned kernel for this arch — no model
               # load needed for check-kernels; catches ptxas OOM/compile errors
               # early, before the (much longer) plan+calibrate pass.
               tesserax check-kernels --json | tee /kernels/check-kernels.json
-              # Warm: load the recipe once with a tiny window; the engine lowers,
-              # compiles and calibrates plans and writes them to TESSERA_KERNEL_CACHE.
-              # Swap --recipe for the ergo recipe name once tessera ships it
-              # (recipe dir name lands in examples/recipes/ + the Supported Models
-              # table); the serve flags mirror the future serving manifest.
-              tesserax \
-                --model hf:ETSERAO_REPO@ETSERAO_REV \
-                --max-model-len 8192 --slots 1 --layers 1 \
-                serve --host 127.0.0.1 --port 18080 --port-file /tmp/port &
+              # Warm: load the model once with a tiny window; the engine lowers,
+              # compiles and calibrates plans and writes them to
+              # TESSERA_KERNEL_CACHE. Direct --model path (no ergo recipe dir
+              # upstream yet); same flags the serving lane uses minus ranks.
+              tesserax --model "$model" serve \
+                --manifest k4 --served-model-name Amazon-Ergo \
+                --host 127.0.0.1 --port 18080 --port-file /tmp/port \
+                --allow-weight-streaming \
+                --max-model-len 8192 --slots 1 --kv-dtype fp8 \
+                --kernel-cache /kernels &
               tpid=$!
               # First successful /v1/models response == plans are compiled+loaded.
               ok=0
-              for i in $(seq 1 240); do
+              for i in $(seq 1 720); do
                 if curl -fsS "http://127.0.0.1:$(cat /tmp/port 2>/dev/null || echo 18080)/v1/models" >/dev/null 2>&1; then ok=1; break; fi
                 sleep 10
               done
@@ -127,7 +130,7 @@ spec:
       volumes:
         - name: models
           persistentVolumeClaim:
-            claimName: model-cache
+            claimName: model-cache-ephemeral-v2
         - name: kernels
           persistentVolumeClaim:
             claimName: tessera-kernel-cache

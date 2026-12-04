@@ -1,11 +1,20 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-# ergo-tessera — STAGED prep lane for Amazon Ergo on the tessera engine.
-# Pull + compile plumbing only: no serving manifests, no ManagedWorkload yet.
-# Release exists now (kindlingai/amazon-ergo-exlr8-k2-k3-k4 @ b80b78b0,
-# 2026-12-03) but is PRE-RELEASE (not post-quant tuned) — re-pin when the
-# tuned update lands. See README.md for the activation gate.
+# ergo-tessera — Amazon Ergo on the tessera engine, TP=2 smoke lane.
+# Pull (suspended, receipt-gated), kernel-cache PVC + warm Job (suspended),
+# serving manifests (2 Deployments + 3 Services + launch ConfigMap), and the
+# ManagedWorkload registration (STANDBY; promote via SSA only).
+# Engine pin: ghcr.io/kindlingai/tessera main-index digest 9477ef80
+# (built 2026-12-04 from 9f07a86c = v0.5.8; ergo arch native).
+# Weights pin: kindlingai/amazon-ergo-exlr8-k2-k3-k4 @ b80b78b0 (PRE-RELEASE;
+# re-pin when the post-quant tuned re-encode lands — receipt + snapshot path
+# change together in launch-rank.sh).
 
 resources:
   - 05-model-pull.yaml
+  - 10-serving-tp2.yaml
+  - managed-workload.yaml
+# NOTE: tessera-kernel-cache PVC lives in the flash lane's kustomization
+# (07-kernel-cache-pvc.yaml, already Bound on the cluster). This lane mounts
+# it by name; do not re-declare it here or the full-tree render double-registers.
