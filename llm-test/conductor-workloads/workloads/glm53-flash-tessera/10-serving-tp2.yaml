@@ -86,7 +86,10 @@ data:
     done
     [ -n "$peer" ] || { echo "peer $peer_svc never resolved" >&2; exit 1; }
     # Rank order is role-fixed: head=0, worker=1 -> [head, worker].
-    if [ "$role" = head ]; then printf '%s:29600 %s:29600\n' "$own" "$peer"; else printf '%s:29600 %s:29600\n' "$peer" "$own"; fi
+    # --peers is COMMA-separated (tesserax usage: <ip:port>,...) — a space
+    # separator makes serve's arg parser treat the second address as an
+    # unknown flag and print usage (2026-12-04 crash loop).
+    if [ "$role" = head ]; then printf '%s:29600,%s:29600\n' "$own" "$peer"; else printf '%s:29600,%s:29600\n' "$peer" "$own"; fi
   # Rank wrapper: gate on the pull receipt, then exec tesserax with the
   # discovered peers. Same model/manifest flags on both ranks.
   launch-rank.sh: |
