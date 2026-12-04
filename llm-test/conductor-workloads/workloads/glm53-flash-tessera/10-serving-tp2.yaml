@@ -97,6 +97,12 @@ data:
     model=/models/.cache/huggingface/hub/models--kindlingai--glm-5.3-flash-exlr8-k2-k3-k4/snapshots/dd31288aa3a2a29456d682e4b135548b596c70f7
     test -s /models/.glm53-flash-tessera-download-complete.json || { echo "pull receipt missing" >&2; exit 1; }
     test -s "$model/config.json" || { echo "model snapshot incomplete" >&2; exit 1; }
+    # Peer discovery is deliberately IN this wrapper, not an init container:
+    # the pod must be Running (readyGate ContainersRunning) while the peer
+    # may not exist yet — Conductor only creates the head after the worker
+    # readyGate is satisfied. discover-peers.sh retries ~10 min; if the peer
+    # never appears, exiting lets the kubelet restart the container and the
+    # retry window resets (crash-loop is visible in pod events).
     peers=$(/launch/discover-peers.sh "$role")
     echo "rank $rank ($role): peers=$peers manifest=k4 sums=host moe=tp"
     export HF_HOME=/models/.cache/huggingface HF_HUB_OFFLINE=1 HOME=/cache
@@ -135,18 +141,15 @@ spec:
             - labelSelector:
                 matchLabels: {lane: glm53-flash-tessera}
               topologyKey: kubernetes.io/hostname
-      initContainers:
-        - name: discover-peers
-          image: ghcr.io/kindlingai/tessera@sha256:641988cfaad01f26587dbd76eaeb258e4d63f43f2fb3593f79d4e5e89d060b75
-          imagePullPolicy: IfNotPresent
-          command: ["/bin/bash", "-ec"]
-          args: ["/launch/discover-peers.sh worker > /run/tessera/peers && cat /run/tessera/peers"]
-          env:
-            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
-            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
-          volumeMounts:
-            - {name: peers, mountPath: /run/tessera}
-            - {name: launch, mountPath: /launch}
+      # NO init container for peer discovery: Conductor's DeploymentSet
+      # machine always starts workers before the head (startOrder only orders
+      # workers among themselves), so the head cannot exist while this pod is
+      # in Init:0/1 — and a pod stuck in init never satisfies the
+      # ContainersRunning readyGate. Discovery therefore happens INSIDE the
+      # main container (launch-rank.sh retries ~10 min, then the container
+      # restarts and retries): the pod goes Running immediately, the worker
+      # readyGate is satisfied, Conductor advances to StartingHead, and the
+      # head's rendezvous DNS record appears while this loop still spins.
       containers:
         - name: tesserax
           image: ghcr.io/kindlingai/tessera@sha256:641988cfaad01f26587dbd76eaeb258e4d63f43f2fb3593f79d4e5e89d060b75
@@ -156,6 +159,8 @@ spec:
           ports:
             - {name: meet, containerPort: 29600, protocol: TCP}
           env:
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
             - {name: HOME, value: /cache}
             - {name: TESSERA_KERNEL_CACHE, value: /kernels}
           resources:
@@ -209,13 +214,10 @@ spec:
         - name: tesserax
           image: ghcr.io/kindlingai/tessera@sha256:641988cfaad01f26587dbd76eaeb258e4d63f43f2fb3593f79d4e5e89d060b75
           imagePullPolicy: IfNotPresent
-          # Rank 0 discovers its peer before serving; the meet in the engine
-          # itself waits for the worker, so no extra startup gate here.
+          # Same wrapper as the worker: rank 0 discovers its peer (the worker
+          # pod exists by now — Conductor started it first), then serves.
           command: ["/bin/bash", "-ec"]
-          args:
-            - |
-              peers=$(/launch/discover-peers.sh head > /run/tessera/peers && cat /run/tessera/peers) || exit 1
-              exec /launch/launch-rank.sh head
+          args: ["/launch/launch-rank.sh head"]
           ports:
             - {name: http, containerPort: 8000, protocol: TCP}
             - {name: meet, containerPort: 29600, protocol: TCP}
