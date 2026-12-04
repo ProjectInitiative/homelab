@@ -155,6 +155,12 @@ spec:
       nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      # The tessera image ships NVRTC but no driver: libcuda.so.1 comes from
+      # the host via the NVIDIA container runtime. Without this class the pod
+      # runs on plain runc, tessera falls back to the CPU backend, and the
+      # plan OverBudgets (the weight-streaming pager exists only on a device
+      # runner). Same class as every other GPU lane (1104, 1104-b, v14).
+      runtimeClassName: nvidia-rdma
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -217,6 +223,12 @@ spec:
       nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      # The tessera image ships NVRTC but no driver: libcuda.so.1 comes from
+      # the host via the NVIDIA container runtime. Without this class the pod
+      # runs on plain runc, tessera falls back to the CPU backend, and the
+      # plan OverBudgets (the weight-streaming pager exists only on a device
+      # runner). Same class as every other GPU lane (1104, 1104-b, v14).
+      runtimeClassName: nvidia-rdma
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
