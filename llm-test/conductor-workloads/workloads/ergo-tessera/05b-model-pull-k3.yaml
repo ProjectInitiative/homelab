@@ -27,7 +27,7 @@ metadata:
     lane: ergo-tessera
     purpose: k3-expert-pull
 spec:
-  backoffLimit: 2
+  backoffLimit: 6
   activeDeadlineSeconds: 28800
   ttlSecondsAfterFinished: 604800
   template:
@@ -38,7 +38,7 @@ spec:
     spec:
       restartPolicy: OnFailure
       automountServiceAccountToken: false
-      nodeSelector: {kubernetes.io/hostname: chronometer}
+      nodeSelector: {kubernetes.io/hostname: sextant}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
       containers:
@@ -77,16 +77,25 @@ spec:
               # kill it if no .part bytes are written for 5 minutes: the
               # container exits nonzero, OnFailure restarts it, and the
               # resume continues from the last written byte.
+              # Portable timing: GNU stat -c %Y (NOT find -newermt; the
+              # busybox find some images ship rejects it and set -e made
+              # every watchdog iteration fatal - the instant-failure loop).
               python3 /opt/puller/puller.py &
               puller_pid=$!
               while kill -0 "$puller_pid" 2>/dev/null; do
                 sleep 30
                 # No .part files left = puller is finishing/verifying; leave it alone.
-                parts=$(find "$snap/experts" -maxdepth 1 -name '*.part' 2>/dev/null | wc -l)
-                [ "$parts" -gt 0 ] || continue
-                newest=$(find "$snap/experts" -maxdepth 1 -name '*.part' -newermt '-320 seconds' 2>/dev/null | head -1)
-                if [ -z "$newest" ]; then
-                  echo "[watchdog] no .part writes for 5+ minutes; killing puller for restart+resume" >&2
+                parts=$(ls "$snap"/experts/*.part 2>/dev/null | wc -l) || true
+                [ "${parts:-0}" -gt 0 ] || continue
+                mtime=0
+                for f in "$snap"/experts/*.part; do
+                  m=$(stat -c %Y "$f" 2>/dev/null) || m=0
+                  [ "$m" -gt "$mtime" ] && mtime=$m
+                done
+                now=$(date +%s) || now=0
+                age=$(( now - mtime ))
+                if [ "$age" -gt 300 ] && [ "$mtime" -gt 0 ]; then
+                  echo "[watchdog] no .part writes for ${age}s; killing puller for restart+resume" >&2
                   kill -9 "$puller_pid" 2>/dev/null || true
                   wait "$puller_pid" 2>/dev/null || true
                   exit 1
