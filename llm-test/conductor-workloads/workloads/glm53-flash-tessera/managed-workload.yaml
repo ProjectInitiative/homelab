@@ -39,7 +39,10 @@ spec:
           startOrder: 10
           stopOrder: 20
           replicas: 1
-          readyGate: DeploymentAvailable
+          # ContainersRunning, NOT DeploymentAvailable: the head pod must
+          # merely exist in DNS while its init waits for the worker's IP —
+          # qualification (readiness) only completes after both ranks meet.
+          readyGate: ContainersRunning
   qualification:
     serviceName: dgx-spark-backend
     path: /health
