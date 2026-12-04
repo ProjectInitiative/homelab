@@ -1,15 +1,16 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-# glm53-flash-tessera — STAGED cache-preload lane for GLM-5.3-Flash exlr8 on
-# the tessera engine. Pull only: no serving manifests, no ManagedWorkload yet.
-# Targets the NEW encrypted cache tier (model-cache-ephemeral-v2), per the
-# model-cache migration direction (1104-b lane precedent).
-#
-# Release: kindlingai/glm-5.3-flash-exlr8-k2-k3-k4 @ dd31288aa3a2a29456d682e4
-# b135548b596c70f7 (2026-11-30). All-K4 profile first (~155 GiB with dense +
-# meta); narrower bit-profiles (bit201/bit248-opt/bit349) can be layered later
-# by extending the include filter — same approach glm53-exlr8-k4 took.
+# glm53-flash-tessera — tessera serving lane for GLM-5.3-Flash exlr8.
+# Checkpoint pulled and verified (155.7 GiB all-K4 on model-cache-ephemeral-v2,
+# receipt .glm53-flash-tessera-download-complete.json). Serving is TP=2
+# PHASE 1: --sums host over the pod network (no RDMA), rank discovery via
+# per-role headless Services + downward API (no IPs/ports in config), rank
+# identity fixed by role (head=0, worker=1). Phase 2 upgrades sums to RoCE
+# (--sums arx --verbs) once the TCP smoke passes. Conductor owns residency
+# via managed-workload.yaml (STANDBY p70 until the smoke passes).
 
 resources:
   - 05-model-pull.yaml
+  - 10-serving-tp2.yaml
+  - managed-workload.yaml

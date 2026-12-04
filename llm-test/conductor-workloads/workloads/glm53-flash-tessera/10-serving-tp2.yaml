@@ -1,0 +1,257 @@
+# GLM-5.3-Flash tessera TP=2 serving lane — PHASE 1 (TCP sums, no RDMA).
+#
+# Engine: tessera (upstream official image, multi-arch arm64, CUDA NVRTC +
+# libibverbs included). Rank mechanics (frontend/serve/src/ranks.rs): every
+# rank runs the same tesserax serve with `--rank N --peers <all addrs in rank
+# order>`; rank 0 binds HTTP, ranks >=1 follow. --sums host (TCP) needs no
+# fabric flags; phase 2 upgrades to --sums arx --verbs for RoCE.
+#
+# NO IPs OR PORTS IN CONFIG: each pod's init resolves its peer through a
+# per-role headless Service (publishNotReadyAddresses) and gets its own IP
+# from the downward API. Rank identity is fixed by role: head=rank 0,
+# worker=rank 1; the peers list is [head, worker] on both sides. Node
+# movement/swap needs zero config change — DNS republishes.
+#
+# Placement: Conductor bestRoute (ring-adjacent pair) per DEC-0061. The two
+# ranks MUST land on different nodes (podAntiAffinity below).
+#
+# desiredState is RUNTIME-ONLY (operator policy 2026-11-11): never in Git;
+# the ManagedWorkload (managed-workload.yaml) registers the lane STANDBY.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: glm53-flash-tessera-head-rendezvous
+  namespace: llm-test
+  labels: {lane: glm53-flash-tessera}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: glm53-flash-tessera-head}
+  ports:
+    - {name: meet, port: 29600, targetPort: 29600, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: glm53-flash-tessera-worker-rendezvous
+  namespace: llm-test
+  labels: {lane: glm53-flash-tessera}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: glm53-flash-tessera-worker}
+  ports:
+    - {name: meet, port: 29600, targetPort: 29600, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: glm53-flash-tessera-api
+  namespace: llm-test
+  labels: {lane: glm53-flash-tessera}
+spec:
+  selector: {app: glm53-flash-tessera-head}
+  ports:
+    - {name: http, port: 8000, targetPort: 8000, protocol: TCP}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: glm53-flash-tessera-launch
+  namespace: llm-test
+  labels: {lane: glm53-flash-tessera}
+data:
+  # Peer discovery init: no IPs in config. Own IP from the downward API;
+  # peer IP from its role's headless rendezvous Service (retries — the peer
+  # pod may not exist yet; publishNotReadyAddresses means DNS answers as
+  # soon as the pod object does). Emits the full rank-ordered peers list.
+  discover-peers.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    role=${1:?role required: head or worker}
+    own=${POD_IP:?downward API podIP required}
+    ns=${POD_NS:?downward API namespace required}
+    if [ "$role" = head ]; then peer_svc=glm53-flash-tessera-worker-rendezvous; else peer_svc=glm53-flash-tessera-head-rendezvous; fi
+    # Single-replica peers: first A record is the peer. Retry ~10 min for
+    # pod-object creation; publishNotReadyAddresses removes readiness lag.
+    peer=''
+    for i in $(seq 1 60); do
+      peer=$(getent ahostsv4 "$peer_svc.$ns.svc.cluster.local" | awk '{print $1; exit}')
+      [ -n "$peer" ] && break
+      sleep 10
+    done
+    [ -n "$peer" ] || { echo "peer $peer_svc never resolved" >&2; exit 1; }
+    # Rank order is role-fixed: head=0, worker=1 -> [head, worker].
+    if [ "$role" = head ]; then printf '%s:29600 %s:29600\n' "$own" "$peer"; else printf '%s:29600 %s:29600\n' "$peer" "$own"; fi
+  # Rank wrapper: gate on the pull receipt, then exec tesserax with the
+  # discovered peers. Same model/manifest flags on both ranks.
+  launch-rank.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    role=${1:?role required: head or worker}
+    if [ "$role" = head ]; then rank=0; else rank=1; fi
+    model=/models/.cache/huggingface/hub/models--kindlingai--glm-5.3-flash-exlr8-k2-k3-k4/snapshots/dd31288aa3a2a29456d682e4b135548b596c70f7
+    test -s /models/.glm53-flash-tessera-download-complete.json || { echo "pull receipt missing" >&2; exit 1; }
+    test -s "$model/config.json" || { echo "model snapshot incomplete" >&2; exit 1; }
+    peers=$(/launch/discover-peers.sh "$role")
+    echo "rank $rank ($role): peers=$peers manifest=k4 sums=host moe=tp"
+    export HF_HOME=/models/.cache/huggingface HF_HUB_OFFLINE=1 HOME=/cache
+    exec tesserax --model "$model" serve \
+      --manifest k4 --served-model-name GLM-5.3-Flash-EXL3 \
+      --host 0.0.0.0 --port 8000 \
+      --rank "$rank" --peers "$peers" \
+      --moe tp --sums host \
+      --max-model-len 131072 --slots 4 --kv-dtype fp8 \
+      --kernel-cache /kernels
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: glm53-flash-tessera-worker
+  namespace: llm-test
+  labels: {app: glm53-flash-tessera-worker, lane: glm53-flash-tessera}
+spec:
+  # Conductor owns replicas (see 02-serving note in glm53-flash-1104).
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: glm53-flash-tessera-worker}
+  template:
+    metadata:
+      labels: {app: glm53-flash-tessera-worker, lane: glm53-flash-tessera}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {lane: glm53-flash-tessera}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: discover-peers
+          image: ghcr.io/kindlingai/tessera@sha256:641988cfaad01f26587dbd76eaeb258e4d63f43f2fb3593f79d4e5e89d060b75
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args: ["/launch/discover-peers.sh worker > /run/tessera/peers && cat /run/tessera/peers"]
+          env:
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+          volumeMounts:
+            - {name: peers, mountPath: /run/tessera}
+            - {name: launch, mountPath: /launch}
+      containers:
+        - name: tesserax
+          image: ghcr.io/kindlingai/tessera@sha256:641988cfaad01f26587dbd76eaeb258e4d63f43f2fb3593f79d4e5e89d060b75
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args: ["/launch/launch-rank.sh worker"]
+          ports:
+            - {name: meet, containerPort: 29600, protocol: TCP}
+          env:
+            - {name: HOME, value: /cache}
+            - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+          resources:
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: kernels, mountPath: /kernels}
+            - {name: cache, mountPath: /cache}
+            - {name: peers, mountPath: /run/tessera}
+            - {name: launch, mountPath: /launch}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: kernels
+          persistentVolumeClaim: {claimName: tessera-kernel-cache}
+        - name: cache
+          emptyDir: {}
+        - name: peers
+          emptyDir: {}
+        - name: launch
+          configMap: {name: glm53-flash-tessera-launch}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: glm53-flash-tessera-head
+  namespace: llm-test
+  labels: {app: glm53-flash-tessera-head, lane: glm53-flash-tessera}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: glm53-flash-tessera-head}
+  template:
+    metadata:
+      labels: {app: glm53-flash-tessera-head, lane: glm53-flash-tessera}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {lane: glm53-flash-tessera}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: tesserax
+          image: ghcr.io/kindlingai/tessera@sha256:641988cfaad01f26587dbd76eaeb258e4d63f43f2fb3593f79d4e5e89d060b75
+          imagePullPolicy: IfNotPresent
+          # Rank 0 discovers its peer before serving; the meet in the engine
+          # itself waits for the worker, so no extra startup gate here.
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              peers=$(/launch/discover-peers.sh head > /run/tessera/peers && cat /run/tessera/peers) || exit 1
+              exec /launch/launch-rank.sh head
+          ports:
+            - {name: http, containerPort: 8000, protocol: TCP}
+            - {name: meet, containerPort: 29600, protocol: TCP}
+          env:
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: HOME, value: /cache}
+            - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 360   # 60m: first load compiles kernels into /kernels
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: kernels, mountPath: /kernels}
+            - {name: cache, mountPath: /cache}
+            - {name: peers, mountPath: /run/tessera}
+            - {name: launch, mountPath: /launch}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: kernels
+          persistentVolumeClaim: {claimName: tessera-kernel-cache}
+        - name: cache
+          emptyDir: {}
+        - name: peers
+          emptyDir: {}
+        - name: launch
+          configMap: {name: glm53-flash-tessera-launch}
