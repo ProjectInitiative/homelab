@@ -183,13 +183,20 @@ data:
       # probed forever while rank 0 waited 10s and cycled).
       head_ip=${peers%%,*}
       head_ip=${head_ip%%:*}
+      # Probe the head's HTTP port (8000), NOT the meet port (29600):
+      # tessera's join expects EVERY connection on 29600 to send the
+      # 4-byte rank handshake, so a connect-and-close probe POISONS rank
+      # 0's accept loop ("failed reading handshake ... failed to fill
+      # whole buffer", 2026-12-05). An HTTP server shrugs it off. The
+      # head binds 8000 just before 29600; the 2s settle covers the gap.
       for i in $(seq 1 600); do
-        if (exec 3<>"/dev/tcp/$head_ip/29600") 2>/dev/null; then
+        if (exec 3<>"/dev/tcp/$head_ip/8000") 2>/dev/null; then
           exec 3>&- 3<&- || true
-          echo "rank $rank: rank 0 meet port is up after $i probe(s)"
+          echo "rank $rank: rank 0 http port is up after $i probe(s)"
+          sleep 2
           break
         fi
-        [ "$i" = "600" ] && { echo "rank 0 meet port never came up" >&2; exit 1; }
+        [ "$i" = "600" ] && { echo "rank 0 http port never came up" >&2; exit 1; }
         sleep 1
       done
     fi
