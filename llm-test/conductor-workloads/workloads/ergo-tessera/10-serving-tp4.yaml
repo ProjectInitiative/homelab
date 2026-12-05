@@ -202,12 +202,48 @@ data:
       # probed forever while rank 0 waited 10s and cycled).
       head_ip=${peers%%,*}
       head_ip=${head_ip%%:*}
+    else
+      head_ip=$POD_IP
+    fi
+    # JOIN BARRIER on the shared kernel PVC. Tessera's initial join gives
+    # rank 0 only 10s (PATIENCE) to accept every peer, and rank N>=1 must
+    # connect to ALL lower ranks within the same deadline - so all four
+    # engines must exec within seconds of each other. Probe-first order
+    # DEADLOCKED under staggered starts (2026-12-05 afternoon: workers
+    # probed rank 0's :8000 before writing markers, rank 0 waited for
+    # markers; then the inverse - rank 0 execed immediately and its 10s
+    # join window expired while workers waited 235 polls for late
+    # markers from pods still in crash backoff). Final order: ALL ranks
+    # (including 0) write a marker + refresher FIRST, then EVERY rank
+    # waits for 4/4 fresh, then ranks 1-3 probe :8000 (rank 0 execs at
+    # barrier completion and binds shortly after). No deadlock either
+    # way: markers are written before anyone waits on anything.
+    # 900 polls = 15 min, long enough to absorb staggered crash-backoff
+    # alignment. Residual risk: the 10s window also covers POST-EXEC
+    # load time, so a mid-load stall on one rank (flaky mounts) can
+    # still miss it - the durable fix is node-local weight staging.
+    bar="/kernels/.join/$head_ip"
+    mkdir -p "$bar"
+    find /kernels/.join -maxdepth 1 -mindepth 1 -type d ! -name "${head_ip}" -mmin +120 -exec rm -rf {} + 2>/dev/null || true
+    ( while true; do touch "$bar/rank-$rank"; sleep 2; done ) &
+    for i in $(seq 1 900); do
+      fresh=0
+      now=$(date +%s)
+      for r in 0 1 2 3; do
+        m=$(stat -c %Y "$bar/rank-$r" 2>/dev/null) || m=0
+        [ $(( now - m )) -lt 6 ] && fresh=$((fresh+1))
+      done
+      [ "$fresh" -ge 4 ] && { echo "rank $rank: join barrier complete ($i poll(s))"; break; }
+      [ "$i" = "900" ] && { echo "rank $rank: join barrier timeout ($fresh/4 fresh)" >&2; exit 1; }
+      sleep 1
+    done
+    if [ "$rank" != "0" ]; then
       # Probe the head's HTTP port (8000), NOT the meet port (29600):
       # tessera's join expects EVERY connection on 29600 to send the
       # 4-byte rank handshake, so a connect-and-close probe POISONS rank
       # 0's accept loop ("failed reading handshake ... failed to fill
-      # whole buffer", 2026-12-05). An HTTP server shrugs it off. The
-      # head binds 8000 just before 29600; the 2s settle covers the gap.
+      # whole buffer", 2026-12-05). An HTTP server shrugs it off. Rank 0
+      # execs at barrier completion and binds 8000 within seconds.
       for i in $(seq 1 600); do
         if (exec 3<>"/dev/tcp/$head_ip/8000") 2>/dev/null; then
           exec 3>&- 3<&- || true
@@ -216,38 +252,6 @@ data:
           break
         fi
         [ "$i" = "600" ] && { echo "rank 0 http port never came up" >&2; exit 1; }
-        sleep 1
-      done
-    else
-      head_ip=$POD_IP
-    fi
-    # JOIN BARRIER on the shared kernel PVC. Tessera's initial join gives
-    # rank 0 only 10s (PATIENCE) to accept every rank, and rank N>=1 must
-    # connect to ALL lower ranks within the same deadline - so all four
-    # engines must bind within seconds of each other. Independent probe
-    # successes are staggered by the head's crash-backoff cycle, which is
-    # what kept killing the join. Each rank refreshes a marker every 2s in
-    # its head-IP directory; a rank execs only when all four markers are
-    # <6s old (fresh = container alive right now). A dead container stops
-    # refreshing and its marker drops out of the count automatically.
-    bar="/kernels/.join/$head_ip"
-    mkdir -p "$bar"
-    find /kernels/.join -maxdepth 1 -mindepth 1 -type d ! -name "${head_ip}" -mmin +120 -exec rm -rf {} + 2>/dev/null || true
-    ( while true; do touch "$bar/rank-$rank"; sleep 2; done ) &
-    if [ "$rank" != "0" ]; then
-      # Rank 0 (the anchor) must NOT wait here: it execs immediately and
-      # binds, which is what unblocks the workers' probes. A rank-0 wait
-      # deadlocks the barrier (head waits for markers, workers wait for
-      # rank 0 to bind - observed 2026-12-05, all four pods silent).
-      for i in $(seq 1 240); do
-        fresh=0
-        now=$(date +%s)
-        for r in 0 1 2 3; do
-          m=$(stat -c %Y "$bar/rank-$r" 2>/dev/null) || m=0
-          [ $(( now - m )) -lt 6 ] && fresh=$((fresh+1))
-        done
-        [ "$fresh" -ge 4 ] && { echo "rank $rank: join barrier complete ($i poll(s))"; break; }
-        [ "$i" = "240" ] && { echo "rank $rank: join barrier timeout ($fresh/4 fresh)" >&2; exit 1; }
         sleep 1
       done
     fi
@@ -259,13 +263,13 @@ data:
     # 128 GB — if the engine OverBudgets here, the lever is a mixed-width
     # manifest (K3/K2 experts), not more nodes.
     # --draft auto removed 2026-12-05: each adaptive-draft variant opens its
-# own runner with its own TESSERA_MEMORY budget, so N variants can
-# aggregate past the per-node cap (chronometer crash). Re-add spec
-# decoding only after the lane is stable and budget behavior is
-# measured. Also drops the 8-variant placement grind per activation.
-exec tesserax --model "$model" serve \
+    # own runner with its own TESSERA_MEMORY budget, so N variants can
+    # aggregate past the per-node cap (chronometer crash). Re-add spec
+    # decoding only after the lane is stable and budget behavior is
+    # measured. Also drops the 8-variant placement grind per activation.
+    exec tesserax --model "$model" serve \
       --manifest k3 --served-model-name Amazon-Ergo \
-          --host 0.0.0.0 --port 8000 \
+      --host 0.0.0.0 --port 8000 \
       --rank "$rank" --peers "$peers" \
       --moe tp --sums host \
       --allow-weight-streaming \
@@ -285,7 +289,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "8"}
+      annotations: {lane.homelab.io/script-rev: "9"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -398,7 +402,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "8"}
+      annotations: {lane.homelab.io/script-rev: "9"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -491,7 +495,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "8"}
+      annotations: {lane.homelab.io/script-rev: "9"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -584,7 +588,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "8"}
+      annotations: {lane.homelab.io/script-rev: "9"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
