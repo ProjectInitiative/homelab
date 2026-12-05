@@ -174,6 +174,25 @@ data:
     model=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
     test -s /models/.ergo-tessera-k3-complete.json || { echo "k3 pull receipt missing" >&2; exit 1; }
     test -s "$model/config.json" || { echo "model snapshot incomplete" >&2; exit 1; }
+    # MOUNT CANARY: after a node reboot the FUSE mounts can be half-dead
+    # (kubelet recorded them as published, but the FUSE conn underneath
+    # returns EIO - 2026-12-05: weight reads and barrier touches both
+    # failed while the juicefs mount pods showed Running). Kubelet never
+    # re-verifies a published mount, so poll until BOTH mounts are
+    # provably usable: /models must yield a real byte (the k3 receipt is
+    # a file on it) and /kernels must take a write. 120 x 5s = 10 min
+    # outlives the mount-heal window, so pods start INTO a healthy mount
+    # instead of crash-looping into backoff against a wedged one.
+    for i in $(seq 1 120); do
+      if head -c 1 /models/.ergo-tessera-k3-complete.json >/dev/null 2>&1 \
+         && touch "/kernels/.mount-check.$$" 2>/dev/null; then
+        rm -f "/kernels/.mount-check.$$" 2>/dev/null || true
+        [ "$i" -gt 1 ] && echo "rank $rank: mounts healthy after $i poll(s)"
+        break
+      fi
+      [ "$i" = "120" ] && { echo "rank $rank: mounts never became usable (EIO)" >&2; exit 1; }
+      sleep 5
+    done
     peers=$(/launch/discover-peers.sh)
     echo "rank $rank: peers=$peers manifest=k3 draft=auto sums=host moe=tp streaming=on reads=direct"
     if [ "$rank" != "0" ]; then

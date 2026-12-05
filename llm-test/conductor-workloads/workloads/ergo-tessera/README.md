@@ -139,3 +139,28 @@ bash llm-test/conductor-workloads/workloads/ergo-tessera/cutover.sh
 ## CI
 
 Renders under the per-workload validation gate (kustomize + kubeconform).
+
+## Recovery runbook: wedged FUSE mounts (post-reboot)
+
+After a DGX node crash/reboot, the juicefs mounts can come up half-dead:
+the mount pods show Running, but reads and writes through the FUSE mount
+return "Input/output error". Kubelet never re-verifies a published mount,
+so lane pods that start during the wedge crash-loop into backoff.
+
+Recovery order (each step only if the previous one didn't clear it):
+
+1. Delete the rank pods (fresh pods get a fresh NodePublish):
+   kubectl -n llm-test delete pod -l lane=ergo-tessera
+2. If EIO persists on a node, delete that node's mount pods so the CSI
+   plugin remounts cleanly:
+   kubectl -n kube-system delete pod -l juicefs-uniqueid=<node>
+3. Last resort: delete the CSI node plugin pod on that node (needs
+   kube-system RBAC):
+   kubectl -n kube-system delete pod -n juicefs-csi-node-<name>
+
+The launch script now includes a mount canary (reads a byte from /models,
+writes a probe file to /kernels, polls up to 10 min) so pods wait out the
+heal window instead of crash-looping - this runbook is mostly needed when
+the wedge outlives 10 minutes or the mounts heal while pods sit in
+CrashLoopBackOff (delete them once, then).
+
