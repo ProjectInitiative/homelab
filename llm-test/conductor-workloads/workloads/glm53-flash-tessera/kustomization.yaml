@@ -4,7 +4,9 @@
 # cluster on every Argo sync. The 155 GiB K4 checkpoint on
 # model-cache-ephemeral-v2 remains useful for a future gr8/vLLM flash lane.
 # To revive: add resources back below AND re-add the dir to
-# llm-test/conductor-workloads/kustomization.yaml.
+# llm-test/conductor-workloads/kustomization.yaml. NOTE: the shared
+# tessera-kernel-cache PVC moved to the ergo lane (07-kernel-cache-pvc.yaml
+# there); do NOT re-declare it here or the full tree double-registers.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 

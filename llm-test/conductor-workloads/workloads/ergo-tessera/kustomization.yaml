@@ -13,6 +13,10 @@ kind: Kustomization
 
 resources:
   - 05-model-pull.yaml
+  # The shared tessera kernel-cache PVC now LIVES here (moved from the
+  # decommissioned flash lane on 2026-12-04 - Argo pruned it with the flash
+  # lane and the head went Pending on "PVC being deleted").
+  - 07-kernel-cache-pvc.yaml
   - 10-serving-tp4.yaml
   - managed-workload.yaml
 # NOTE: tessera-kernel-cache PVC lives in the flash lane's kustomization
