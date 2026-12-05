@@ -1,0 +1,20 @@
+# Shared kernel cache for tessera serving lanes. Compiled CUDA plans are
+# per (model, arch, TP) but the cache format is content-addressed, so one
+# RWX volume serves every lane. First lane load compiles (slow); later
+# starts on any spark node are warm.
+# HOME: the ergo lane (2026-12-04). It previously lived in the flash lane's
+# kustomization; the flash decommission pruned it with the lane and the
+# ergo head went Pending on "PVC being deleted". Recreate-on-prune is
+# expected here: a fresh PVC only costs a re-compile, never weights.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tessera-kernel-cache
+  namespace: llm-test
+  labels: {lane: ergo-tessera}
+spec:
+  accessModes: [ReadWriteMany]
+  resources:
+    requests:
+      storage: 40Gi
+  storageClassName: juicefs-cache-sc
