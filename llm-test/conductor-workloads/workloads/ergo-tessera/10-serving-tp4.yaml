@@ -183,8 +183,6 @@ data:
       # probed forever while rank 0 waited 10s and cycled).
       head_ip=${peers%%,*}
       head_ip=${head_ip%%:*}
-    else
-      head_ip=$POD_IP
       # Probe the head's HTTP port (8000), NOT the meet port (29600):
       # tessera's join expects EVERY connection on 29600 to send the
       # 4-byte rank handshake, so a connect-and-close probe POISONS rank
@@ -201,6 +199,8 @@ data:
         [ "$i" = "600" ] && { echo "rank 0 http port never came up" >&2; exit 1; }
         sleep 1
       done
+    else
+      head_ip=$POD_IP
     fi
     # JOIN BARRIER on the shared kernel PVC. Tessera's initial join gives
     # rank 0 only 10s (PATIENCE) to accept every rank, and rank N>=1 must
