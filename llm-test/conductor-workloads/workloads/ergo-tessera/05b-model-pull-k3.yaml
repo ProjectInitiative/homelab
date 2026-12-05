@@ -108,14 +108,24 @@ spec:
               k3 = sorted((root / "experts").glob("*.k3.safetensors"))
               if len(k3) != 63:
                   raise SystemExit(f"expected 63 k3 expert files, found {len(k3)}")
+              # Stream-hash in 64 MiB chunks: read_bytes() would load each
+              # ~6.5 GB expert file whole and OOM the 4 Gi container
+              # (observed 2026-12-04: the pull completed, verification OOM'd).
+              chunk = 64 * 1024 * 1024
               verified = 0
               for f in k3:
                   h = root / "hashes" / (f.name + ".sha256")
                   if not h.is_file():
                       raise SystemExit(f"no hash sidecar for {f.name}")
                   want = h.read_text().split()[0]
-                  got = hashlib.sha256(f.read_bytes()).hexdigest()
-                  if got != want:
+                  d = hashlib.sha256()
+                  with f.open("rb") as fh:
+                      while True:
+                          b = fh.read(chunk)
+                          if not b:
+                              break
+                          d.update(b)
+                  if d.hexdigest() != want:
                       raise SystemExit(f"hash mismatch: {f.name}")
                   verified += 1
               receipt = {
@@ -130,7 +140,7 @@ spec:
               echo "k3 pull complete: $marker"
           resources:
             requests: {cpu: "500m", memory: 1Gi}
-            limits: {cpu: "4", memory: 4Gi}
+            limits: {cpu: "4", memory: 8Gi}
           volumeMounts:
             - {name: models, mountPath: /models}
       volumes:
