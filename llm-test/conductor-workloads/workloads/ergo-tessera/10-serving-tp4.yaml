@@ -215,17 +215,23 @@ data:
     mkdir -p "$bar"
     find /kernels/.join -maxdepth 1 -mindepth 1 -type d ! -name "${head_ip}" -mmin +120 -exec rm -rf {} + 2>/dev/null || true
     ( while true; do touch "$bar/rank-$rank"; sleep 2; done ) &
-    for i in $(seq 1 240); do
-      fresh=0
-      now=$(date +%s)
-      for r in 0 1 2 3; do
-        m=$(stat -c %Y "$bar/rank-$r" 2>/dev/null) || m=0
-        [ $(( now - m )) -lt 6 ] && fresh=$((fresh+1))
+    if [ "$rank" != "0" ]; then
+      # Rank 0 (the anchor) must NOT wait here: it execs immediately and
+      # binds, which is what unblocks the workers' probes. A rank-0 wait
+      # deadlocks the barrier (head waits for markers, workers wait for
+      # rank 0 to bind - observed 2026-12-05, all four pods silent).
+      for i in $(seq 1 240); do
+        fresh=0
+        now=$(date +%s)
+        for r in 0 1 2 3; do
+          m=$(stat -c %Y "$bar/rank-$r" 2>/dev/null) || m=0
+          [ $(( now - m )) -lt 6 ] && fresh=$((fresh+1))
+        done
+        [ "$fresh" -ge 4 ] && { echo "rank $rank: join barrier complete ($i poll(s))"; break; }
+        [ "$i" = "240" ] && { echo "rank $rank: join barrier timeout ($fresh/4 fresh)" >&2; exit 1; }
+        sleep 1
       done
-      [ "$fresh" -ge 4 ] && { echo "rank $rank: join barrier complete ($i poll(s))"; break; }
-      [ "$i" = "240" ] && { echo "rank $rank: join barrier timeout ($fresh/4 fresh)" >&2; exit 1; }
-      sleep 1
-    done
+    fi
     export HF_HOME=/models/.cache/huggingface HF_HUB_OFFLINE=1 HOME=/cache
     export TESSERA_READS=direct
     # --allow-weight-streaming: TP=4 pins ~127 GiB/rank of experts; the
