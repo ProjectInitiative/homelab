@@ -177,7 +177,12 @@ data:
     peers=$(/launch/discover-peers.sh)
     echo "rank $rank: peers=$peers manifest=k3 draft=auto sums=host moe=tp streaming=on reads=direct"
     if [ "$rank" != "0" ]; then
-      head_ip=${peers%%,*}          # rank 0 is always first in the list
+      # head entry is "ip:29600"; strip the port or /dev/tcp parses
+      # "10.42.5.27:29600" as a hostname and the probe never resolves
+      # (2026-12-05: this silently broke the alignment gate - ranks
+      # probed forever while rank 0 waited 10s and cycled).
+      head_ip=${peers%%,*}
+      head_ip=${head_ip%%:*}
       for i in $(seq 1 600); do
         if (exec 3<>"/dev/tcp/$head_ip/29600") 2>/dev/null; then
           exec 3>&- 3<&- || true
