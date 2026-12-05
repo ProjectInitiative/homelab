@@ -78,7 +78,7 @@ spec:
           volumeMounts: []
       containers:
         - name: tesserax
-          image: ghcr.io/kindlingai/tessera@sha256:1898b25623eb87ef256570cc46909972b26a005a4706faa9c022555b8bd80871
+          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
           imagePullPolicy: IfNotPresent
           env:
             - {name: HF_HOME, value: /models/.cache/huggingface}
