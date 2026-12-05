@@ -183,6 +183,8 @@ data:
       # probed forever while rank 0 waited 10s and cycled).
       head_ip=${peers%%,*}
       head_ip=${head_ip%%:*}
+    else
+      head_ip=$POD_IP
       # Probe the head's HTTP port (8000), NOT the meet port (29600):
       # tessera's join expects EVERY connection on 29600 to send the
       # 4-byte rank handshake, so a connect-and-close probe POISONS rank
@@ -200,6 +202,30 @@ data:
         sleep 1
       done
     fi
+    # JOIN BARRIER on the shared kernel PVC. Tessera's initial join gives
+    # rank 0 only 10s (PATIENCE) to accept every rank, and rank N>=1 must
+    # connect to ALL lower ranks within the same deadline - so all four
+    # engines must bind within seconds of each other. Independent probe
+    # successes are staggered by the head's crash-backoff cycle, which is
+    # what kept killing the join. Each rank refreshes a marker every 2s in
+    # its head-IP directory; a rank execs only when all four markers are
+    # <6s old (fresh = container alive right now). A dead container stops
+    # refreshing and its marker drops out of the count automatically.
+    bar="/kernels/.join/$head_ip"
+    mkdir -p "$bar"
+    find /kernels/.join -maxdepth 1 -mindepth 1 -type d ! -name "${head_ip}" -mmin +120 -exec rm -rf {} + 2>/dev/null || true
+    ( while true; do touch "$bar/rank-$rank"; sleep 2; done ) &
+    for i in $(seq 1 240); do
+      fresh=0
+      now=$(date +%s)
+      for r in 0 1 2 3; do
+        m=$(stat -c %Y "$bar/rank-$r" 2>/dev/null) || m=0
+        [ $(( now - m )) -lt 6 ] && fresh=$((fresh+1))
+      done
+      [ "$fresh" -ge 4 ] && { echo "rank $rank: join barrier complete ($i poll(s))"; break; }
+      [ "$i" = "240" ] && { echo "rank $rank: join barrier timeout ($fresh/4 fresh)" >&2; exit 1; }
+      sleep 1
+    done
     export HF_HOME=/models/.cache/huggingface HF_HUB_OFFLINE=1 HOME=/cache
     export TESSERA_READS=direct
     # --allow-weight-streaming: TP=4 pins ~127 GiB/rank of experts; the
