@@ -321,6 +321,14 @@ spec:
             - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
             - {name: HOME, value: /cache}
             - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+            # Memory::Device on an integrated GPU budgets max(GPU, MemTotal)
+            # = ALL 127.5 GiB of host RAM per rank; the planner then sizes
+            # plan buffers + KV pool + expert cache to fill it, carving host
+            # RAM to zero on UMA (2026-12-05: all 4 nodes at 0 avail, FUSE
+            # I/O errors, thrash). Cap the budget explicitly: plan+cache
+            # 104 GiB, leaving ~18 GiB for OS, juicefs, pinned expert
+            # streams, and memguard's 1 GiB floor.
+            - {name: TESSERA_MEMORY, value: "104G"}
           startupProbe:
             httpGet: {path: /health, port: http}
             periodSeconds: 10
@@ -419,6 +427,14 @@ spec:
             - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
             - {name: HOME, value: /cache}
             - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+            # Memory::Device on an integrated GPU budgets max(GPU, MemTotal)
+            # = ALL 127.5 GiB of host RAM per rank; the planner then sizes
+            # plan buffers + KV pool + expert cache to fill it, carving host
+            # RAM to zero on UMA (2026-12-05: all 4 nodes at 0 avail, FUSE
+            # I/O errors, thrash). Cap the budget explicitly: plan+cache
+            # 104 GiB, leaving ~18 GiB for OS, juicefs, pinned expert
+            # streams, and memguard's 1 GiB floor.
+            - {name: TESSERA_MEMORY, value: "104G"}
           resources:
             requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
             limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
@@ -503,6 +519,14 @@ spec:
             - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
             - {name: HOME, value: /cache}
             - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+            # Memory::Device on an integrated GPU budgets max(GPU, MemTotal)
+            # = ALL 127.5 GiB of host RAM per rank; the planner then sizes
+            # plan buffers + KV pool + expert cache to fill it, carving host
+            # RAM to zero on UMA (2026-12-05: all 4 nodes at 0 avail, FUSE
+            # I/O errors, thrash). Cap the budget explicitly: plan+cache
+            # 104 GiB, leaving ~18 GiB for OS, juicefs, pinned expert
+            # streams, and memguard's 1 GiB floor.
+            - {name: TESSERA_MEMORY, value: "104G"}
           resources:
             requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
             limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
@@ -587,6 +611,14 @@ spec:
             - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
             - {name: HOME, value: /cache}
             - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+            # Memory::Device on an integrated GPU budgets max(GPU, MemTotal)
+            # = ALL 127.5 GiB of host RAM per rank; the planner then sizes
+            # plan buffers + KV pool + expert cache to fill it, carving host
+            # RAM to zero on UMA (2026-12-05: all 4 nodes at 0 avail, FUSE
+            # I/O errors, thrash). Cap the budget explicitly: plan+cache
+            # 104 GiB, leaving ~18 GiB for OS, juicefs, pinned expert
+            # streams, and memguard's 1 GiB floor.
+            - {name: TESSERA_MEMORY, value: "104G"}
           resources:
             requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
             limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
