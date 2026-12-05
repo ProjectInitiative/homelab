@@ -1,3 +1,10 @@
+# DECOMMISSIONED 2026-12-04 - NOT rendered anywhere; kept for reference.
+# The glm5_next wrapper config is not tessera-loadable (no arch match in
+# any upstream branch or v0.5.8), and the lane's Deployments churned the
+# cluster on every Argo sync. The 155 GiB K4 checkpoint on
+# model-cache-ephemeral-v2 remains useful for a future gr8/vLLM flash lane.
+# To revive: add resources back below AND re-add the dir to
+# llm-test/conductor-workloads/kustomization.yaml.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 

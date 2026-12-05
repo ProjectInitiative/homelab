@@ -113,7 +113,10 @@ spec:
               # (observed 2026-12-04: the pull completed, verification OOM'd).
               chunk = 64 * 1024 * 1024
               verified = 0
-              for f in k3:
+              import time
+              t0 = time.monotonic()
+              hashed = 0
+              for fi, f in enumerate(k3):
                   h = root / "hashes" / (f.name + ".sha256")
                   if not h.is_file():
                       raise SystemExit(f"no hash sidecar for {f.name}")
@@ -128,6 +131,10 @@ spec:
                   if d.hexdigest() != want:
                       raise SystemExit(f"hash mismatch: {f.name}")
                   verified += 1
+                  hashed += f.stat().st_size
+                  el = time.monotonic() - t0
+                  print(f"[verify] {verified}/63 files, {hashed/2**30:.1f} GiB hashed, "
+                        f"elapsed {el:.0f}s, rate {hashed/1e9/el:.2f} GB/s", flush=True)
               receipt = {
                   "profile": "k3 routed experts addendum (shared@k4 + dense + drafter + indexes from base pull)",
                   "k3_expert_files": len(k3),

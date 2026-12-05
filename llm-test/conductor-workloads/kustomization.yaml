@@ -18,5 +18,10 @@ resources:
   - workloads/flare-glm53
   - workloads/cygnet-classifier-amd
   - workloads/cygnet-classifier-nvidia
+  # glm53-flash-tessera DECOMMISSIONED 2026-12-04: its glm5_next wrapper
+  # config matches no tessera arch (files kept under workloads/ for a future
+  # gr8/vLLM flash lane). Its Deployments churned on every Argo sync
+  # (implicit replicas=1 vs Conductor's Standby=0) and tripped
+  # NodeExpandVolume PVC errors on nodes without an established
+  # relationship - remove it from the cluster via Argo prune.
   - workloads/ergo-tessera
-  - workloads/glm53-flash-tessera
