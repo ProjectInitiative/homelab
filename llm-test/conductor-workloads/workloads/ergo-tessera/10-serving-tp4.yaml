@@ -194,7 +194,7 @@ data:
       sleep 5
     done
     peers=$(/launch/discover-peers.sh)
-    echo "rank $rank: peers=$peers manifest=k3 draft=auto sums=host moe=tp streaming=on reads=direct"
+    echo "rank $rank: peers=$peers manifest=k3 draft=none sums=host moe=tp streaming=on reads=direct"
     if [ "$rank" != "0" ]; then
       # head entry is "ip:29600"; strip the port or /dev/tcp parses
       # "10.42.5.27:29600" as a hostname and the probe never resolves
@@ -258,10 +258,14 @@ data:
     # VRAM cache. NOTE: pinned + dense + KV + activations is TIGHT on
     # 128 GB — if the engine OverBudgets here, the lever is a mixed-width
     # manifest (K3/K2 experts), not more nodes.
-    exec tesserax --model "$model" serve \
+    # --draft auto removed 2026-12-05: each adaptive-draft variant opens its
+# own runner with its own TESSERA_MEMORY budget, so N variants can
+# aggregate past the per-node cap (chronometer crash). Re-add spec
+# decoding only after the lane is stable and budget behavior is
+# measured. Also drops the 8-variant placement grind per activation.
+exec tesserax --model "$model" serve \
       --manifest k3 --served-model-name Amazon-Ergo \
-      --draft auto \
-      --host 0.0.0.0 --port 8000 \
+          --host 0.0.0.0 --port 8000 \
       --rank "$rank" --peers "$peers" \
       --moe tp --sums host \
       --allow-weight-streaming \
@@ -281,6 +285,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera}
+      annotations: {lane.homelab.io/script-rev: "8"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -393,6 +398,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
+      annotations: {lane.homelab.io/script-rev: "8"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -485,6 +491,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
+      annotations: {lane.homelab.io/script-rev: "8"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -577,6 +584,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
+      annotations: {lane.homelab.io/script-rev: "8"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
