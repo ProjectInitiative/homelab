@@ -1,0 +1,309 @@
+# Cache-ring probe: measures per-node read rates through the juicefs mount.
+#
+# Answers two questions directly (2026-12-06):
+#   1. Is the gcache ring serving weights fast? (rate through /models)
+#   2. Is the node-local load-phase stage faster? (rate through
+#      /models-local, present once 08-model-stage-local completed)
+#
+# What it times per node:
+#   A. the LOAD-PHASE set: all files <1G under the model snapshot
+#      (dense + vocab + manifests + indices, ~32 GB) via /models
+#      - this is exactly what the engine reads during "load Amazon-Ergo",
+#        so this number IS the join-window budget input
+#   B. the same set via /models-local if staged (comparison: NVMe vs ring)
+#   C. two k3 expert blobs via /models (~13 GB) - the serve-time
+#      streaming path through the gcache ring
+#
+# Usage (manual, one-shot - NOT in kustomization.yaml):
+#   kubectl apply -f 09-cache-ring-probe.yaml
+#   kubectl -n llm-test logs -l stage=cache-probe --prefix -f
+#
+# Safe to run any time; reads only, idempotent, no writes outside the
+# pod. Run AFTER 08-model-stage-local completes for the B comparison.
+#
+# NOTE: run one probe at a time per node is fine, but do NOT run this
+# while the lane is activating - the probe would compete for the same
+# ring bandwidth the engine is streaming on.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-ringprobe-sextant
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: cache-probe}
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: cache-probe}
+    spec:
+      nodeName: sextant
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: probe
+          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SNAP=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+              rate() {  # rate <label> <file>...
+                local label="$1"; shift
+                local bytes=0 start end
+                for f in "$@"; do
+                  [ -f "$f" ] || continue
+                  bytes=$(( bytes + $(stat -c %s "$f") ))
+                done
+                [ "$bytes" -eq 0 ] && { echo "$label: nothing to read"; return; }
+                start=$(date +%s%N)
+                for f in "$@"; do
+                  [ -f "$f" ] || continue
+                  dd if="$f" of=/dev/null bs=8M iflag=fullblock 2>/dev/null
+                done
+                end=$(date +%s%N)
+                awk -v b="$bytes" -v ms=$(( (end - start) / 1000000 )) -v l="$label" \
+                  'BEGIN { printf "%s: %.2f GB in %.1f s = %.0f MB/s\n", l, b/1e9, ms/1000, b/1048576/(ms/1000) }'
+              }
+              echo "=== node: $(hostname) ==="
+              # A: the load-phase set via the ring (/models)
+              files=()
+              while IFS= read -r -d '' f; do files+=("$f"); done < \
+                <(find "$SNAP" -type f -size -1G -print0)
+              rate "A load-phase via /models (ring)" "${files[@]}"
+              # B: the same set via the node-local stage
+              if [ -s /models-local/ergo-k3/.stage-complete.json ]; then
+                lfiles=()
+                while IFS= read -r -d '' f; do lfiles+=("$f"); done < \
+                  <(find /models-local/ergo-k3 -type f ! -lname '*' -size -1G -print0)
+                rate "B load-phase via /models-local (NVMe)" "${lfiles[@]}"
+              else
+                echo "B: stage missing (run 08-model-stage-local first)"
+              fi
+              # C: two k3 expert blobs via the ring (serve-time path)
+              blobs=()
+              while IFS= read -r -d '' f; do blobs+=("$f"); done < \
+                <(find "$SNAP" -type f -size +1G -print0 | head -n 2)
+              rate "C 2x k3 blobs via /models (ring)" "${blobs[@]}"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 2Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local, readOnly: true}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-ringprobe-chronometer
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: cache-probe}
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: cache-probe}
+    spec:
+      nodeName: chronometer
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: probe
+          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SNAP=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+              rate() {
+                local label="$1"; shift
+                local bytes=0 start end
+                for f in "$@"; do
+                  [ -f "$f" ] || continue
+                  bytes=$(( bytes + $(stat -c %s "$f") ))
+                done
+                [ "$bytes" -eq 0 ] && { echo "$label: nothing to read"; return; }
+                start=$(date +%s%N)
+                for f in "$@"; do
+                  [ -f "$f" ] || continue
+                  dd if="$f" of=/dev/null bs=8M iflag=fullblock 2>/dev/null
+                done
+                end=$(date +%s%N)
+                awk -v b="$bytes" -v ms=$(( (end - start) / 1000000 )) -v l="$label" \
+                  'BEGIN { printf "%s: %.2f GB in %.1f s = %.0f MB/s\n", l, b/1e9, ms/1000, b/1048576/(ms/1000) }'
+              }
+              echo "=== node: $(hostname) ==="
+              files=()
+              while IFS= read -r -d '' f; do files+=("$f"); done < \
+                <(find "$SNAP" -type f -size -1G -print0)
+              rate "A load-phase via /models (ring)" "${files[@]}"
+              if [ -s /models-local/ergo-k3/.stage-complete.json ]; then
+                lfiles=()
+                while IFS= read -r -d '' f; do lfiles+=("$f"); done < \
+                  <(find /models-local/ergo-k3 -type f ! -lname '*' -size -1G -print0)
+                rate "B load-phase via /models-local (NVMe)" "${lfiles[@]}"
+              else
+                echo "B: stage missing (run 08-model-stage-local first)"
+              fi
+              blobs=()
+              while IFS= read -r -d '' f; do blobs+=("$f"); done < \
+                <(find "$SNAP" -type f -size +1G -print0 | head -n 2)
+              rate "C 2x k3 blobs via /models (ring)" "${blobs[@]}"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 2Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local, readOnly: true}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-ringprobe-astrolabe
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: cache-probe}
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: cache-probe}
+    spec:
+      nodeName: astrolabe
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: probe
+          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SNAP=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+              rate() {
+                local label="$1"; shift
+                local bytes=0 start end
+                for f in "$@"; do
+                  [ -f "$f" ] || continue
+                  bytes=$(( bytes + $(stat -c %s "$f") ))
+                done
+                [ "$bytes" -eq 0 ] && { echo "$label: nothing to read"; return; }
+                start=$(date +%s%N)
+                for f in "$@"; do
+                  [ -f "$f" ] || continue
+                  dd if="$f" of=/dev/null bs=8M iflag=fullblock 2>/dev/null
+                done
+                end=$(date +%s%N)
+                awk -v b="$bytes" -v ms=$(( (end - start) / 1000000 )) -v l="$label" \
+                  'BEGIN { printf "%s: %.2f GB in %.1f s = %.0f MB/s\n", l, b/1e9, ms/1000, b/1048576/(ms/1000) }'
+              }
+              echo "=== node: $(hostname) ==="
+              files=()
+              while IFS= read -r -d '' f; do files+=("$f"); done < \
+                <(find "$SNAP" -type f -size -1G -print0)
+              rate "A load-phase via /models (ring)" "${files[@]}"
+              if [ -s /models-local/ergo-k3/.stage-complete.json ]; then
+                lfiles=()
+                while IFS= read -r -d '' f; do lfiles+=("$f"); done < \
+                  <(find /models-local/ergo-k3 -type f ! -lname '*' -size -1G -print0)
+                rate "B load-phase via /models-local (NVMe)" "${lfiles[@]}"
+              else
+                echo "B: stage missing (run 08-model-stage-local first)"
+              fi
+              blobs=()
+              while IFS= read -r -d '' f; do blobs+=("$f"); done < \
+                <(find "$SNAP" -type f -size +1G -print0 | head -n 2)
+              rate "C 2x k3 blobs via /models (ring)" "${blobs[@]}"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 2Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local, readOnly: true}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-ringprobe-octant
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: cache-probe}
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: cache-probe}
+    spec:
+      nodeName: octant
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: probe
+          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SNAP=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+              rate() {
+                local label="$1"; shift
+                local bytes=0 start end
+                for f in "$@"; do
+                  [ -f "$f" ] || continue
+                  bytes=$(( bytes + $(stat -c %s "$f") ))
+                done
+                [ "$bytes" -eq 0 ] && { echo "$label: nothing to read"; return; }
+                start=$(date +%s%N)
+                for f in "$@"; do
+                  [ -f "$f" ] || continue
+                  dd if="$f" of=/dev/null bs=8M iflag=fullblock 2>/dev/null
+                done
+                end=$(date +%s%N)
+                awk -v b="$bytes" -v ms=$(( (end - start) / 1000000 )) -v l="$label" \
+                  'BEGIN { printf "%s: %.2f GB in %.1f s = %.0f MB/s\n", l, b/1e9, ms/1000, b/1048576/(ms/1000) }'
+              }
+              echo "=== node: $(hostname) ==="
+              files=()
+              while IFS= read -r -d '' f; do files+=("$f"); done < \
+                <(find "$SNAP" -type f -size -1G -print0)
+              rate "A load-phase via /models (ring)" "${files[@]}"
+              if [ -s /models-local/ergo-k3/.stage-complete.json ]; then
+                lfiles=()
+                while IFS= read -r -d '' f; do lfiles+=("$f"); done < \
+                  <(find /models-local/ergo-k3 -type f ! -lname '*' -size -1G -print0)
+                rate "B load-phase via /models-local (NVMe)" "${lfiles[@]}"
+              else
+                echo "B: stage missing (run 08-model-stage-local first)"
+              fi
+              blobs=()
+              while IFS= read -r -d '' f; do blobs+=("$f"); done < \
+                <(find "$SNAP" -type f -size +1G -print0 | head -n 2)
+              rate "C 2x k3 blobs via /models (ring)" "${blobs[@]}"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 2Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local, readOnly: true}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
