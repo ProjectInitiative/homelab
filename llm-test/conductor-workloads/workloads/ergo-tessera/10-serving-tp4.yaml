@@ -171,7 +171,15 @@ data:
     #!/bin/bash
     set -euo pipefail
     rank=${RANK:?RANK required (0-3)}
-    model=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+    # Load-phase files read from the node-local stage (fast, deterministic);
+    # expert blobs are symlinks back to /models (gcache ring serves them).
+    if [ -s /models-local/ergo-k3/.stage-complete.json ]; then
+      model=/models-local/ergo-k3
+      echo "rank $rank: using node-local stage /models-local/ergo-k3"
+    else
+      model=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+      echo "rank $rank: node-local stage missing, falling back to juicefs (SLOW, join-window risk)" >&2
+    fi
     test -s /models/.ergo-tessera-k3-complete.json || { echo "k3 pull receipt missing" >&2; exit 1; }
     test -s "$model/config.json" || { echo "model snapshot incomplete" >&2; exit 1; }
     # MOUNT CANARY: after a node reboot the FUSE mounts can be half-dead
@@ -289,7 +297,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "9"}
+      annotations: {lane.homelab.io/script-rev: "10"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -376,12 +384,22 @@ spec:
             limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local, readOnly: true}
             - {name: kernels, mountPath: /kernels}
             - {name: cache, mountPath: /cache}
             - {name: launch, mountPath: /launch}
       volumes:
         - name: models
           persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          # Load-phase files (dense/vocab/manifests/indices, ~35 GB) staged
+          # per node by the 08-model-stage-local Jobs; expert blobs are
+          # SYMLINKS back into /models so the gcache ring keeps serving
+          # them distributed + LRU'd at serve time. Local loads are fast
+          # and deterministic, which is what the engine's hard-coded 10s
+          # join window needs (2026-12-05: loads finished minutes apart
+          # over juicefs and every rank timed out waiting).
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
         - name: kernels
           persistentVolumeClaim: {claimName: tessera-kernel-cache}
         - name: cache
@@ -402,7 +420,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "9"}
+      annotations: {lane.homelab.io/script-rev: "10"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -469,12 +487,22 @@ spec:
             limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local, readOnly: true}
             - {name: kernels, mountPath: /kernels}
             - {name: cache, mountPath: /cache}
             - {name: launch, mountPath: /launch}
       volumes:
         - name: models
           persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          # Load-phase files (dense/vocab/manifests/indices, ~35 GB) staged
+          # per node by the 08-model-stage-local Jobs; expert blobs are
+          # SYMLINKS back into /models so the gcache ring keeps serving
+          # them distributed + LRU'd at serve time. Local loads are fast
+          # and deterministic, which is what the engine's hard-coded 10s
+          # join window needs (2026-12-05: loads finished minutes apart
+          # over juicefs and every rank timed out waiting).
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
         - name: kernels
           persistentVolumeClaim: {claimName: tessera-kernel-cache}
         - name: cache
@@ -495,7 +523,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "9"}
+      annotations: {lane.homelab.io/script-rev: "10"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -562,12 +590,22 @@ spec:
             limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local, readOnly: true}
             - {name: kernels, mountPath: /kernels}
             - {name: cache, mountPath: /cache}
             - {name: launch, mountPath: /launch}
       volumes:
         - name: models
           persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          # Load-phase files (dense/vocab/manifests/indices, ~35 GB) staged
+          # per node by the 08-model-stage-local Jobs; expert blobs are
+          # SYMLINKS back into /models so the gcache ring keeps serving
+          # them distributed + LRU'd at serve time. Local loads are fast
+          # and deterministic, which is what the engine's hard-coded 10s
+          # join window needs (2026-12-05: loads finished minutes apart
+          # over juicefs and every rank timed out waiting).
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
         - name: kernels
           persistentVolumeClaim: {claimName: tessera-kernel-cache}
         - name: cache
@@ -588,7 +626,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "9"}
+      annotations: {lane.homelab.io/script-rev: "10"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -655,12 +693,22 @@ spec:
             limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local, readOnly: true}
             - {name: kernels, mountPath: /kernels}
             - {name: cache, mountPath: /cache}
             - {name: launch, mountPath: /launch}
       volumes:
         - name: models
           persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          # Load-phase files (dense/vocab/manifests/indices, ~35 GB) staged
+          # per node by the 08-model-stage-local Jobs; expert blobs are
+          # SYMLINKS back into /models so the gcache ring keeps serving
+          # them distributed + LRU'd at serve time. Local loads are fast
+          # and deterministic, which is what the engine's hard-coded 10s
+          # join window needs (2026-12-05: loads finished minutes apart
+          # over juicefs and every rank timed out waiting).
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
         - name: kernels
           persistentVolumeClaim: {claimName: tessera-kernel-cache}
         - name: cache
