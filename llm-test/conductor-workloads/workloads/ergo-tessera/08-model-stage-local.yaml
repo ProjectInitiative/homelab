@@ -52,7 +52,7 @@ spec:
               mkdir -p "$DST"
               cd "$SRC"
               echo "copying load-phase files (<1G) ..."
-              find . -type f -size -1G -print0 | xargs -0 -r cp --parents --target-directory="$DST"
+              find . -type f ! -size +1G -print0 | xargs -0 -r cp --parents --target-directory="$DST"
               echo "symlinking expert blobs (>1G) back to /models ..."
               find . -type f -size +1G -print0 | while IFS= read -r -d '' f; do
                 mkdir -p "$DST/$(dirname "$f")"
@@ -107,7 +107,7 @@ spec:
               mkdir -p "$DST"
               cd "$SRC"
               echo "copying load-phase files (<1G) ..."
-              find . -type f -size -1G -print0 | xargs -0 -r cp --parents --target-directory="$DST"
+              find . -type f ! -size +1G -print0 | xargs -0 -r cp --parents --target-directory="$DST"
               echo "symlinking expert blobs (>1G) back to /models ..."
               find . -type f -size +1G -print0 | while IFS= read -r -d '' f; do
                 mkdir -p "$DST/$(dirname "$f")"
@@ -162,7 +162,7 @@ spec:
               mkdir -p "$DST"
               cd "$SRC"
               echo "copying load-phase files (<1G) ..."
-              find . -type f -size -1G -print0 | xargs -0 -r cp --parents --target-directory="$DST"
+              find . -type f ! -size +1G -print0 | xargs -0 -r cp --parents --target-directory="$DST"
               echo "symlinking expert blobs (>1G) back to /models ..."
               find . -type f -size +1G -print0 | while IFS= read -r -d '' f; do
                 mkdir -p "$DST/$(dirname "$f")"
@@ -217,7 +217,7 @@ spec:
               mkdir -p "$DST"
               cd "$SRC"
               echo "copying load-phase files (<1G) ..."
-              find . -type f -size -1G -print0 | xargs -0 -r cp --parents --target-directory="$DST"
+              find . -type f ! -size +1G -print0 | xargs -0 -r cp --parents --target-directory="$DST"
               echo "symlinking expert blobs (>1G) back to /models ..."
               find . -type f -size +1G -print0 | while IFS= read -r -d '' f; do
                 mkdir -p "$DST/$(dirname "$f")"

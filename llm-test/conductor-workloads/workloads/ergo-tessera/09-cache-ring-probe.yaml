@@ -70,13 +70,13 @@ spec:
               # A: the load-phase set via the ring (/models)
               files=()
               while IFS= read -r -d '' f; do files+=("$f"); done < \
-                <(find "$SNAP" -type f -size -1G -print0)
+                <(find "$SNAP" -type f ! -size +1G -print0)
               rate "A load-phase via /models (ring)" "${files[@]}"
               # B: the same set via the node-local stage
               if [ -s /models-local/ergo-k3/.stage-complete.json ]; then
                 lfiles=()
                 while IFS= read -r -d '' f; do lfiles+=("$f"); done < \
-                  <(find /models-local/ergo-k3 -type f ! -lname '*' -size -1G -print0)
+                  <(find /models-local/ergo-k3 -type f ! -lname '*' ! -size +1G -print0)
                 rate "B load-phase via /models-local (NVMe)" "${lfiles[@]}"
               else
                 echo "B: stage missing (run 08-model-stage-local first)"
@@ -142,12 +142,12 @@ spec:
               echo "=== node: $(hostname) ==="
               files=()
               while IFS= read -r -d '' f; do files+=("$f"); done < \
-                <(find "$SNAP" -type f -size -1G -print0)
+                <(find "$SNAP" -type f ! -size +1G -print0)
               rate "A load-phase via /models (ring)" "${files[@]}"
               if [ -s /models-local/ergo-k3/.stage-complete.json ]; then
                 lfiles=()
                 while IFS= read -r -d '' f; do lfiles+=("$f"); done < \
-                  <(find /models-local/ergo-k3 -type f ! -lname '*' -size -1G -print0)
+                  <(find /models-local/ergo-k3 -type f ! -lname '*' ! -size +1G -print0)
                 rate "B load-phase via /models-local (NVMe)" "${lfiles[@]}"
               else
                 echo "B: stage missing (run 08-model-stage-local first)"
@@ -212,12 +212,12 @@ spec:
               echo "=== node: $(hostname) ==="
               files=()
               while IFS= read -r -d '' f; do files+=("$f"); done < \
-                <(find "$SNAP" -type f -size -1G -print0)
+                <(find "$SNAP" -type f ! -size +1G -print0)
               rate "A load-phase via /models (ring)" "${files[@]}"
               if [ -s /models-local/ergo-k3/.stage-complete.json ]; then
                 lfiles=()
                 while IFS= read -r -d '' f; do lfiles+=("$f"); done < \
-                  <(find /models-local/ergo-k3 -type f ! -lname '*' -size -1G -print0)
+                  <(find /models-local/ergo-k3 -type f ! -lname '*' ! -size +1G -print0)
                 rate "B load-phase via /models-local (NVMe)" "${lfiles[@]}"
               else
                 echo "B: stage missing (run 08-model-stage-local first)"
@@ -282,12 +282,12 @@ spec:
               echo "=== node: $(hostname) ==="
               files=()
               while IFS= read -r -d '' f; do files+=("$f"); done < \
-                <(find "$SNAP" -type f -size -1G -print0)
+                <(find "$SNAP" -type f ! -size +1G -print0)
               rate "A load-phase via /models (ring)" "${files[@]}"
               if [ -s /models-local/ergo-k3/.stage-complete.json ]; then
                 lfiles=()
                 while IFS= read -r -d '' f; do lfiles+=("$f"); done < \
-                  <(find /models-local/ergo-k3 -type f ! -lname '*' -size -1G -print0)
+                  <(find /models-local/ergo-k3 -type f ! -lname '*' ! -size +1G -print0)
                 rate "B load-phase via /models-local (NVMe)" "${lfiles[@]}"
               else
                 echo "B: stage missing (run 08-model-stage-local first)"
