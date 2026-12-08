@@ -92,7 +92,7 @@ spec:
       volumes:
         - name: models
           persistentVolumeClaim:
-            claimName: model-cache
+            claimName: model-cache-ephemeral-v2
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -247,7 +247,7 @@ spec:
       volumes:
         - name: models
           persistentVolumeClaim:
-            claimName: model-cache
+            claimName: model-cache-ephemeral-v2
         - name: shm
           emptyDir:
             medium: Memory

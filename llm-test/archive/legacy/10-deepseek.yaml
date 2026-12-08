@@ -368,7 +368,7 @@ spec:
             name: miaai-vision-exp-deps
         - name: models
           persistentVolumeClaim:
-            claimName: model-cache
+            claimName: model-cache-ephemeral-v2
         - name: local-models
           hostPath:
             path: /var/lib/llm-test/deepseek-local
@@ -724,7 +724,7 @@ spec:
             name: miaai-vision-exp-deps
         - name: models
           persistentVolumeClaim:
-            claimName: model-cache
+            claimName: model-cache-ephemeral-v2
         - name: local-models
           hostPath:
             path: /var/lib/llm-test/deepseek-local

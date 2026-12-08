@@ -1,0 +1,217 @@
+# FS INVENTORY - read-only audit of every known/used juicefs root FS.
+#
+# Purpose (2026-12-07, operator decision): all PVCs should be dynamic,
+# subPath-isolated; whole-FS static mounts are deprecated. Before
+# consolidating and deleting, inventory every FS we have.
+#
+# One Job per namespace (a PVC can only be mounted from its own
+# namespace). All mounts READ-ONLY. No writes anywhere.
+#
+# Usage (manual, one-shot - NOT in kustomization.yaml):
+#   kubectl apply -f 10-fs-inventory.yaml
+#   kubectl logs -n llm-test job/fs-inventory-llm-test
+#   kubectl logs -n argo job/fs-inventory-argo
+#   ... etc
+#
+# The image is the multi-arch gcache CSI image (arm64 on DGX, amd64 on
+# capstan) - already cached on every node via the mount pods.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fs-inventory-llm-test
+  namespace: llm-test
+  labels: {stage: fs-inventory}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  template:
+    metadata: {labels: {stage: fs-inventory}}
+    spec:
+      restartPolicy: Never
+      nodeSelector: {gpu: dgx-spark}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: inventory
+          image: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:6aaf22da@sha256:6be0d28b164dd51fec49b9a36877dbc34e604fdfecc86d8c03a34c5a5abdeb19
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              inv() {
+                echo "############ $1 ($2) ############"
+                echo "-- total: $(du -sh "$2" 2>/dev/null | cut -f1)"
+                echo "-- top dirs (d2):"
+                du -xh -d2 "$2" 2>/dev/null | sort -rh | head -25
+                echo "-- files over 1G:"
+                find "$2" -type f -size +1G -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -15 | awk '{printf "%.1f GB\t%s\n", $1/1e9, $2}'
+              }
+              inv "model-cache (OLD juicefs-mc FS, e95bc32e)" /mnt/inv-model-cache
+              inv "model-cache-ephemeral-v2 (current, 9dcd4f60)" /mnt/inv-ephemeral
+              inv "tessera-kernel-cache (b8860f49)" /mnt/inv-kernels
+              inv "litellm-chatgpt-tokens" /mnt/inv-litellm
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          volumeMounts:
+            - {name: model-cache, mountPath: /mnt/inv-model-cache, readOnly: true}
+            - {name: ephemeral, mountPath: /mnt/inv-ephemeral, readOnly: true}
+            - {name: kernels, mountPath: /mnt/inv-kernels, readOnly: true}
+            - {name: litellm, mountPath: /mnt/inv-litellm, readOnly: true}
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim: {claimName: model-cache, readOnly: true}
+        - name: ephemeral
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2, readOnly: true}
+        - name: kernels
+          persistentVolumeClaim: {claimName: tessera-kernel-cache, readOnly: true}
+        - name: litellm
+          persistentVolumeClaim: {claimName: litellm-chatgpt-tokens, readOnly: true}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fs-inventory-argo
+  namespace: argo
+  labels: {stage: fs-inventory}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  template:
+    metadata: {labels: {stage: fs-inventory}}
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: inventory
+          image: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:6aaf22da@sha256:6be0d28b164dd51fec49b9a36877dbc34e604fdfecc86d8c03a34c5a5abdeb19
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              inv() {
+                echo "############ $1 ($2) ############"
+                echo "-- total: $(du -sh "$2" 2>/dev/null | cut -f1)"
+                echo "-- top dirs (d2):"
+                du -xh -d2 "$2" 2>/dev/null | sort -rh | head -25
+                echo "-- files over 1G:"
+                find "$2" -type f -size +1G -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -15 | awk '{printf "%.1f GB\t%s\n", $1/1e9, $2}'
+              }
+              inv "argo-data (1Ti, current)" /mnt/inv-argo-data
+              inv "argo-root (32Gi, current)" /mnt/inv-argo-root
+              inv "argo-lite-home (100Gi)" /mnt/inv-argo-lite
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          volumeMounts:
+            - {name: argo-data, mountPath: /mnt/inv-argo-data, readOnly: true}
+            - {name: argo-root, mountPath: /mnt/inv-argo-root, readOnly: true}
+            - {name: argo-lite, mountPath: /mnt/inv-argo-lite, readOnly: true}
+      volumes:
+        - name: argo-data
+          persistentVolumeClaim: {claimName: argo-data, readOnly: true}
+        - name: argo-root
+          persistentVolumeClaim: {claimName: argo-root, readOnly: true}
+        - name: argo-lite
+          persistentVolumeClaim: {claimName: argo-lite-home, readOnly: true}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fs-inventory-campfire
+  namespace: campfire-kimi-k31
+  labels: {stage: fs-inventory}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  template:
+    metadata: {labels: {stage: fs-inventory}}
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: inventory
+          image: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:6aaf22da@sha256:6be0d28b164dd51fec49b9a36877dbc34e604fdfecc86d8c03a34c5a5abdeb19
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              echo "############ campfire-kimi-k31-models (2Ti) ############"
+              echo "-- total: $(du -sh /mnt/inv 2>/dev/null | cut -f1)"
+              echo "-- top dirs (d2):"
+              du -xh -d2 /mnt/inv 2>/dev/null | sort -rh | head -25
+              echo "-- files over 1G:"
+              find /mnt/inv -type f -size +1G -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -15 | awk '{printf "%.1f GB\t%s\n", $1/1e9, $2}'
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /mnt/inv, readOnly: true}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: campfire-kimi-k31-models, readOnly: true}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fs-inventory-samba
+  namespace: samba
+  labels: {stage: fs-inventory}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  template:
+    metadata: {labels: {stage: fs-inventory}}
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: inventory
+          image: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:6aaf22da@sha256:6be0d28b164dd51fec49b9a36877dbc34e604fdfecc86d8c03a34c5a5abdeb19
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              echo "############ samba-share (2Ti) ############"
+              echo "-- total: $(du -sh /mnt/inv 2>/dev/null | cut -f1)"
+              echo "-- top dirs (d2):"
+              du -xh -d2 /mnt/inv 2>/dev/null | sort -rh | head -25
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          volumeMounts:
+            - {name: share, mountPath: /mnt/inv, readOnly: true}
+      volumes:
+        - name: share
+          persistentVolumeClaim: {claimName: samba-share, readOnly: true}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fs-inventory-mcp
+  namespace: mcp-system
+  labels: {stage: fs-inventory}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  template:
+    metadata: {labels: {stage: fs-inventory}}
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: inventory
+          image: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:6aaf22da@sha256:6be0d28b164dd51fec49b9a36877dbc34e604fdfecc86d8c03a34c5a5abdeb19
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              echo "############ mcp-staging (50Gi) ############"
+              echo "-- total: $(du -sh /mnt/inv 2>/dev/null | cut -f1)"
+              echo "-- top dirs (d2):"
+              du -xh -d2 /mnt/inv 2>/dev/null | sort -rh | head -25
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          volumeMounts:
+            - {name: staging, mountPath: /mnt/inv, readOnly: true}
+      volumes:
+        - name: staging
+          persistentVolumeClaim: {claimName: mcp-staging, readOnly: true}

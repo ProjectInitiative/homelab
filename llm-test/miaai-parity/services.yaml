@@ -1839,10 +1839,11 @@ spec:
         app: gate-inspector
         role: ai-platform-tooling
     spec:
-      # This CPU-only viewer stores redacted decisions on the model-cache PVC.
-      # That PVC's ring patch is PVC-scoped; an unpinned consumer on Capstan
-      # puts its cache under /mnt/pool (bcachefs). Keep the consumer on DGX,
-      # where the model-cache ring belongs.
+      # This CPU-only viewer stores redacted decisions on the
+      # model-cache-ephemeral-v2 PVC. That PVC's ring patch is PVC-scoped;
+      # an unpinned consumer on Capstan puts its cache under /mnt/pool
+      # (bcachefs). Keep the consumer on DGX, where the ephemeral ring
+      # belongs.
       nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
@@ -1895,7 +1896,7 @@ spec:
               value: http://cygnet-gate.llm-test.svc.cluster.local:8009/v1/systemone
             - name: AI_GATE_INSPECTOR_URL
               value: http://localhost:8770
-            # durable decision log -> model-cache PVC subPath rkcls-decisions
+            # durable decision log -> model-cache-ephemeral-v2 PVC subPath rkcls-decisions
             # (post-redaction records only; consumed by rkcls distillation)
             - name: DECISIONS_LOG
               value: /data/decisions.jsonl
@@ -1909,8 +1910,8 @@ spec:
             - name: decisions-log
               mountPath: /data
               # subPath: inspector sees ONLY the rkcls-decisions subdir of
-              # model-cache (least privilege); file lands at
-              # model-cache:/rkcls-decisions/decisions.jsonl where distill.py
+              # model-cache-ephemeral-v2 (least privilege); file lands at
+              # model-cache-ephemeral-v2:/rkcls-decisions/decisions.jsonl where distill.py
               # expects it
               subPath: rkcls-decisions
       volumes:
@@ -1925,7 +1926,7 @@ spec:
                 path: inspector.py
         - name: decisions-log
           persistentVolumeClaim:
-            claimName: model-cache
+            claimName: model-cache-ephemeral-v2
 ---
 apiVersion: v1
 kind: Service

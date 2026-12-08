@@ -549,7 +549,7 @@ spec:
       volumes:
         - name: models
           persistentVolumeClaim:
-            claimName: model-cache
+            claimName: model-cache-ephemeral-v2
         - name: launch
           configMap:
             name: tensorfold-v14-launch
@@ -861,7 +861,7 @@ spec:
       volumes:
         - name: models
           persistentVolumeClaim:
-            claimName: model-cache
+            claimName: model-cache-ephemeral-v2
         - name: launch
           configMap:
             name: tensorfold-v14-launch
