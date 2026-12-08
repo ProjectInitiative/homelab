@@ -1,0 +1,98 @@
+# FS ROOT AUDIT - mounts the juicefs ROOT filesystems directly (bypassing
+# PVC subPaths) so we can see every subPath/volume directory that exists,
+# including ones no PVC points at anymore.
+#
+# Use cases:
+#   1. Pre-deletion inventory: what actually lives in each root FS
+#   2. Post-deletion verification: confirm a drained volume's subPath dir
+#      (pvc-<uid>) and its S3-referenced data are gone
+#
+# Runs in juicefs-platform because the FS credential secrets are
+# namespace-scoped. Read-only mounts, cache DISABLED (--cache-size=0) so
+# an audit never pollutes node disk caches.
+#
+# Usage (manual, one-shot - not in any kustomization):
+#   kubectl apply -f llm-test/fs-root-audit.yaml
+#   kubectl -n juicefs-platform logs job/fs-root-audit
+#   kubectl -n juicefs-platform delete job fs-root-audit
+#
+# Audit script args:
+#   TARGET=pvc-afa2ecdd-04ae-4af9-9e08-e1da4...  set to a subPath name to
+#   focus the "verify gone" check after deleting that volume (default
+#   checks the retired model-cache subPath).
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fs-root-audit
+  namespace: juicefs-platform
+  labels: {stage: fs-root-audit}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 7200
+  template:
+    metadata: {labels: {stage: fs-root-audit}}
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: audit
+          image: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:6aaf22da@sha256:6be0d28b164dd51fec49b9a36877dbc34e604fdfecc86d8c03a34c5a5abdeb19
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            privileged: true
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              TARGET="${TARGET:-pvc-afa2ecdd-04ae-4af9-9e08-e1ea1c6d1947}"
+              mkdir -p /mnt/root-mc /mnt/root-cache /tmp/jfscache
+              M1=$(cat /secrets/mc/metaurl)
+              M2=$(cat /secrets/cache/metaurl)
+              juicefs mount "$M1" /mnt/root-mc --read-only --cache-size=0 &
+              MNT1=$!
+              juicefs mount "$M2" /mnt/root-cache --read-only --cache-size=0 &
+              MNT2=$!
+              for i in $(seq 1 60); do
+                mountpoint -q /mnt/root-mc && mountpoint -q /mnt/root-cache && break
+                sleep 2
+              done
+              mountpoint -q /mnt/root-mc || { echo "FATAL: root-mc never mounted" >&2; exit 1; }
+              mountpoint -q /mnt/root-cache || { echo "FATAL: root-cache never mounted" >&2; exit 1; }
+              echo "################ ROOT: juicefs-mc (secrets/mc) ################"
+              echo "-- top level:"
+              ls -la /mnt/root-mc/
+              echo "-- sizes (may take minutes):"
+              du -xsh /mnt/root-mc/* 2>/dev/null | sort -rh | head -30
+              echo "-- VERIFY target dir present/absent: $TARGET"
+              if [ -e "/mnt/root-mc/$TARGET" ]; then
+                echo "STILL PRESENT: /mnt/root-mc/$TARGET"
+                du -xsh "/mnt/root-mc/$TARGET" 2>/dev/null
+                find "/mnt/root-mc/$TARGET" -maxdepth 2 | head -20
+              else
+                echo "GONE: /mnt/root-mc/$TARGET (drain confirmed at FS level)"
+              fi
+              echo "################ ROOT: juicefs-mc-cache (secrets/cache) #########"
+              echo "-- top level:"
+              ls -la /mnt/root-cache/
+              echo "-- sizes:"
+              du -xsh /mnt/root-cache/* 2>/dev/null | sort -rh | head -30
+              echo "-- VERIFY same target on cache root (should be absent - wrong FS):"
+              [ -e "/mnt/root-cache/$TARGET" ] && echo "PRESENT (unexpected)" || echo "absent (expected)"
+              echo "################ done ################"
+              # leave mounts to the pod lifetime; job exit unmounts
+          env:
+            - name: TARGET
+              value: pvc-afa2ecdd-04ae-4af9-9e08-e1ea1c6d1947
+          resources:
+            requests: {cpu: "1", memory: 2Gi}
+            limits: {cpu: "4", memory: 8Gi}
+          volumeMounts:
+            - {name: mc-creds, mountPath: /secrets/mc, readOnly: true}
+            - {name: cache-creds, mountPath: /secrets/cache, readOnly: true}
+            - {name: tmp, mountPath: /tmp/jfscache}
+      volumes:
+        - name: mc-creds
+          secret: {secretName: juicefs-creds}
+        - name: cache-creds
+          secret: {secretName: juicefs-creds-cache}
+        - name: tmp
+          emptyDir: {}
