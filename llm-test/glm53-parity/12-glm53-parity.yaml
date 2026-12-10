@@ -541,7 +541,7 @@ spec:
       volumes:
         - name: models
           persistentVolumeClaim:
-            claimName: model-cache
+            claimName: model-cache-ephemeral-v2
         - name: warmup
           configMap:
             name: glm53-boot-warmup
@@ -928,7 +928,7 @@ spec:
       volumes:
         - name: models
           persistentVolumeClaim:
-            claimName: model-cache
+            claimName: model-cache-ephemeral-v2
         - name: fabric-config
           configMap:
             name: glm53-rdma-fabric

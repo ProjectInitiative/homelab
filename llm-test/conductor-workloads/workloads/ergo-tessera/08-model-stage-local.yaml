@@ -1,0 +1,271 @@
+# Node-local staging of the ergo k3 load-phase files (one Job per DGX node).
+#
+# WHY: tessera's join sequence is load-then-bind-then-join with a
+# HARD-CODED 10s window for every rank to bind. Loads over juicefs
+# finish minutes apart after node bounces (cold/varied cache states),
+# so the first rank to finish waits 10s and dies (observed 2026-12-05
+# repeatedly). Staging the load-phase files (dense ~32 GB, vocab,
+# manifests, expert indices) on each node's local NVMe makes loads
+# fast and deterministic. The EXPERT BLOBS are NOT copied - they are
+# SYMLINKS back into /models, so the gcache ring keeps serving them
+# distributed (one copy per DEC-0050) and LRU-evicted at serve time.
+#
+# Usage (manual, one-shot - NOT in kustomization.yaml):
+#   kubectl apply -f 08-model-stage-local.yaml
+#   kubectl -n llm-test get jobs -w   # wait for 4 x Complete
+#
+# Each Job needs ~45 GB free on the node's root disk (non-expert files copied, however large; >1G expert blobs symlinked). Idempotent: a
+# completed stage short-circuits via the .stage-complete.json receipt.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-stage-sextant
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: models-local}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: models-local}
+    spec:
+      nodeName: sextant
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: stage
+          # tessera image is already cached on every DGX node (no pull).
+          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SRC=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+              DST=/models-local/ergo-k3
+              test -s "$SRC/config.json" || { echo "FATAL: source snapshot missing" >&2; exit 1; }
+              if [ -s "$DST/.stage-complete.json" ]; then
+                echo "stage already complete: $DST"
+                exit 0
+              fi
+              rm -rf "$DST"
+              mkdir -p "$DST"
+              cd "$SRC"
+              echo "staging: copy non-expert files, symlink >1G expert blobs ..."
+              find . -type f -print0 | while IFS= read -r -d '' f; do
+                mkdir -p "$DST/$(dirname "$f")"
+                # Structural rule, not size-only: ANY file over 1G under
+                # experts/ is a blob (symlink to the gcache ring); the
+                # load-phase set (dense/vocab/manifests/indices, even if
+                # an individual file exceeds 1G) is copied LOCAL - the
+                # probe measured 41-132 MB/s ring reads, which cannot
+                # meet the 10s join window (2026-12-06).
+                if [ "$(stat -c %s "$f")" -gt 1073741824 ] && [[ "$f" == *experts* ]]; then
+                  ln -sfn "$SRC/$f" "$DST/$f"
+                else
+                  cp "$f" "$DST/$f"
+                fi
+              done
+              df -h /var/lib/tessera-stage | tail -1
+              echo '{"staged": true, "node": "'"$(hostname)"'", "date": "'"$(date -u +%FT%TZ)"'"}' > "$DST/.stage-complete.json"
+              echo "stage complete: $DST"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "8", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-stage-chronometer
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: models-local}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: models-local}
+    spec:
+      nodeName: chronometer
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: stage
+          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SRC=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+              DST=/models-local/ergo-k3
+              test -s "$SRC/config.json" || { echo "FATAL: source snapshot missing" >&2; exit 1; }
+              if [ -s "$DST/.stage-complete.json" ]; then
+                echo "stage already complete: $DST"
+                exit 0
+              fi
+              rm -rf "$DST"
+              mkdir -p "$DST"
+              cd "$SRC"
+              echo "staging: copy non-expert files, symlink >1G expert blobs ..."
+              find . -type f -print0 | while IFS= read -r -d '' f; do
+                mkdir -p "$DST/$(dirname "$f")"
+                # Structural rule, not size-only: ANY file over 1G under
+                # experts/ is a blob (symlink to the gcache ring); the
+                # load-phase set (dense/vocab/manifests/indices, even if
+                # an individual file exceeds 1G) is copied LOCAL - the
+                # probe measured 41-132 MB/s ring reads, which cannot
+                # meet the 10s join window (2026-12-06).
+                if [ "$(stat -c %s "$f")" -gt 1073741824 ] && [[ "$f" == *experts* ]]; then
+                  ln -sfn "$SRC/$f" "$DST/$f"
+                else
+                  cp "$f" "$DST/$f"
+                fi
+              done
+              df -h /var/lib/tessera-stage | tail -1
+              echo '{"staged": true, "node": "'"$(hostname)"'", "date": "'"$(date -u +%FT%TZ)"'"}' > "$DST/.stage-complete.json"
+              echo "stage complete: $DST"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "8", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-stage-astrolabe
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: models-local}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: models-local}
+    spec:
+      nodeName: astrolabe
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: stage
+          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SRC=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+              DST=/models-local/ergo-k3
+              test -s "$SRC/config.json" || { echo "FATAL: source snapshot missing" >&2; exit 1; }
+              if [ -s "$DST/.stage-complete.json" ]; then
+                echo "stage already complete: $DST"
+                exit 0
+              fi
+              rm -rf "$DST"
+              mkdir -p "$DST"
+              cd "$SRC"
+              echo "staging: copy non-expert files, symlink >1G expert blobs ..."
+              find . -type f -print0 | while IFS= read -r -d '' f; do
+                mkdir -p "$DST/$(dirname "$f")"
+                # Structural rule, not size-only: ANY file over 1G under
+                # experts/ is a blob (symlink to the gcache ring); the
+                # load-phase set (dense/vocab/manifests/indices, even if
+                # an individual file exceeds 1G) is copied LOCAL - the
+                # probe measured 41-132 MB/s ring reads, which cannot
+                # meet the 10s join window (2026-12-06).
+                if [ "$(stat -c %s "$f")" -gt 1073741824 ] && [[ "$f" == *experts* ]]; then
+                  ln -sfn "$SRC/$f" "$DST/$f"
+                else
+                  cp "$f" "$DST/$f"
+                fi
+              done
+              df -h /var/lib/tessera-stage | tail -1
+              echo '{"staged": true, "node": "'"$(hostname)"'", "date": "'"$(date -u +%FT%TZ)"'"}' > "$DST/.stage-complete.json"
+              echo "stage complete: $DST"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "8", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-stage-octant
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: models-local}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: models-local}
+    spec:
+      nodeName: octant
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: stage
+          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SRC=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+              DST=/models-local/ergo-k3
+              test -s "$SRC/config.json" || { echo "FATAL: source snapshot missing" >&2; exit 1; }
+              if [ -s "$DST/.stage-complete.json" ]; then
+                echo "stage already complete: $DST"
+                exit 0
+              fi
+              rm -rf "$DST"
+              mkdir -p "$DST"
+              cd "$SRC"
+              echo "staging: copy non-expert files, symlink >1G expert blobs ..."
+              find . -type f -print0 | while IFS= read -r -d '' f; do
+                mkdir -p "$DST/$(dirname "$f")"
+                # Structural rule, not size-only: ANY file over 1G under
+                # experts/ is a blob (symlink to the gcache ring); the
+                # load-phase set (dense/vocab/manifests/indices, even if
+                # an individual file exceeds 1G) is copied LOCAL - the
+                # probe measured 41-132 MB/s ring reads, which cannot
+                # meet the 10s join window (2026-12-06).
+                if [ "$(stat -c %s "$f")" -gt 1073741824 ] && [[ "$f" == *experts* ]]; then
+                  ln -sfn "$SRC/$f" "$DST/$f"
+                else
+                  cp "$f" "$DST/$f"
+                fi
+              done
+              df -h /var/lib/tessera-stage | tail -1
+              echo '{"staged": true, "node": "'"$(hostname)"'", "date": "'"$(date -u +%FT%TZ)"'"}' > "$DST/.stage-complete.json"
+              echo "stage complete: $DST"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "8", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}

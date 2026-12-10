@@ -21,6 +21,10 @@ kind: Kustomization
 
 resources:
   - 05-model-pull.yaml
-  - 07-kernel-cache-pvc.yaml
+  # 07-kernel-cache-pvc.yaml removed: the shared tessera-kernel-cache PVC
+  # moved to the ergo lane on 2026-12-04 (see that dir). The stale
+  # reference broke this dir's per-dir CI render (file no longer exists
+  # here) and blocked every dev->main merge. This dir is DECOMMISSIONED
+  # anyway - these entries exist only so a revival has a checklist.
   - 10-serving-tp2.yaml
   - managed-workload.yaml

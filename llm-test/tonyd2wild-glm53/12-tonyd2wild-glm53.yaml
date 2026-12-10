@@ -188,7 +188,7 @@ spec:
       volumes:
         - name: models
           persistentVolumeClaim:
-            claimName: model-cache
+            claimName: model-cache-ephemeral-v2
         - name: dshm
           emptyDir:
             medium: Memory
@@ -378,7 +378,7 @@ spec:
       volumes:
         - name: models
           persistentVolumeClaim:
-            claimName: model-cache
+            claimName: model-cache-ephemeral-v2
         - name: dshm
           emptyDir:
             medium: Memory
