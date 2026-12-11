@@ -173,14 +173,14 @@ data:
     rank=${RANK:?RANK required (0-3)}
     # Load-phase files read from the node-local stage (fast, deterministic);
     # expert blobs are symlinks back to /models (gcache ring serves them).
-    if [ -s /models-local/ergo-k3/.stage-complete.json ]; then
-      model=/models-local/ergo-k3
-      echo "rank $rank: using node-local stage /models-local/ergo-k3"
+    if [ -s /models-local/ergo-2p5/.stage-complete.json ]; then
+      model=/models-local/ergo-2p5
+      echo "rank $rank: using node-local stage /models-local/ergo-2p5"
     else
-      model=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+      model=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/bea3476608623dd7b089842d7b1eb17557299d22
       echo "rank $rank: node-local stage missing, falling back to juicefs (SLOW, join-window risk)" >&2
     fi
-    test -s /models/.ergo-tessera-k3-complete.json || { echo "k3 pull receipt missing" >&2; exit 1; }
+    test -s /models/.ergo-tessera-2p5-complete.json || { echo "2p5 pull receipt missing" >&2; exit 1; }
     test -s "$model/config.json" || { echo "model snapshot incomplete" >&2; exit 1; }
     # MOUNT CANARY: after a node reboot the FUSE mounts can be half-dead
     # (kubelet recorded them as published, but the FUSE conn underneath
@@ -202,7 +202,7 @@ data:
       sleep 5
     done
     peers=$(/launch/discover-peers.sh)
-    echo "rank $rank: peers=$peers manifest=k3 draft=none sums=host moe=tp streaming=on reads=direct"
+    echo "rank $rank: peers=$peers manifest=exlr8-2p5 draft=auto sums=arx moe=ep reads=direct"
     if [ "$rank" != "0" ]; then
       # head entry is "ip:29600"; strip the port or /dev/tcp parses
       # "10.42.5.27:29600" as a hostname and the probe never resolves
@@ -276,12 +276,12 @@ data:
     # decoding only after the lane is stable and budget behavior is
     # measured. Also drops the 8-variant placement grind per activation.
     exec tesserax --model "$model" serve \
-      --manifest k3 --served-model-name Amazon-Ergo \
+      --manifest exlr8-2p5 --served-model-name Amazon-Ergo \
       --host 0.0.0.0 --port 8000 \
       --rank "$rank" --peers "$peers" \
-      --moe tp --sums host \
-      --allow-weight-streaming \
-      --max-model-len 32768 --slots 2 --kv-dtype fp8 \
+      --moe ep --sums arx --sum-wire fp8 \
+      --max-model-len 524288 --slots 6 --kv-dtype fp8 \
+      --max-batch-rows 2048 --reuse-prefix --draft auto \
       --kernel-cache /kernels
 ---
 apiVersion: apps/v1
@@ -302,7 +302,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera, serving.homelab.io/alias: dgx-spark}
-      annotations: {lane.homelab.io/script-rev: "11"}
+      annotations: {lane.homelab.io/script-rev: "12"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -369,7 +369,7 @@ spec:
             # I/O errors, thrash). Cap the budget explicitly: plan+cache
             # 104 GiB, leaving ~18 GiB for OS, juicefs, pinned expert
             # streams, and memguard's 1 GiB floor.
-            - {name: TESSERA_MEMORY, value: "104G"}
+            - {name: TESSERA_MEMORY, value: "120G"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -429,7 +429,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "11"}
+      annotations: {lane.homelab.io/script-rev: "12"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -490,7 +490,7 @@ spec:
             # I/O errors, thrash). Cap the budget explicitly: plan+cache
             # 104 GiB, leaving ~18 GiB for OS, juicefs, pinned expert
             # streams, and memguard's 1 GiB floor.
-            - {name: TESSERA_MEMORY, value: "104G"}
+            - {name: TESSERA_MEMORY, value: "120G"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -536,7 +536,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "11"}
+      annotations: {lane.homelab.io/script-rev: "12"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -597,7 +597,7 @@ spec:
             # I/O errors, thrash). Cap the budget explicitly: plan+cache
             # 104 GiB, leaving ~18 GiB for OS, juicefs, pinned expert
             # streams, and memguard's 1 GiB floor.
-            - {name: TESSERA_MEMORY, value: "104G"}
+            - {name: TESSERA_MEMORY, value: "120G"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -643,7 +643,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "11"}
+      annotations: {lane.homelab.io/script-rev: "12"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -704,7 +704,7 @@ spec:
             # I/O errors, thrash). Cap the budget explicitly: plan+cache
             # 104 GiB, leaving ~18 GiB for OS, juicefs, pinned expert
             # streams, and memguard's 1 GiB floor.
-            - {name: TESSERA_MEMORY, value: "104G"}
+            - {name: TESSERA_MEMORY, value: "120G"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
