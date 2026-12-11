@@ -1385,13 +1385,14 @@ data:
     model_list:
       - model_name: dgx-spark
         litellm_params:
-          model: hosted_vllm/GLM-5.3-Flash-EXL3
+          # 2026-12-11: resident lane is ergo-tessera (Amazon-Ergo, 32k window)
+          model: openai/Amazon-Ergo
           api_base: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1
           api_key: sk-local
         model_info:
-          max_input_tokens: 512000
-          max_output_tokens: 32768
-          max_tokens: 512000
+          max_input_tokens: 28672
+          max_output_tokens: 4096
+          max_tokens: 32768
       - model_name: qwen3.8-flash-next-halogen
         litellm_params:
           model: openai/qwen3.8-flash-next-halogen
