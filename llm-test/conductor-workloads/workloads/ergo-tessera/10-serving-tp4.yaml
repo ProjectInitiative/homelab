@@ -297,7 +297,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "10"}
+      annotations: {lane.homelab.io/script-rev: "11"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -319,7 +319,7 @@ spec:
       # bounded retry, fails closed below 115 GiB host-visible.
       initContainers:
         - name: reclaim-vm-cache
-          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:78b5518a9ec8ada78168999211660d728ed83da7441d5695134c15e277245ad4
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -344,7 +344,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: tesserax
-          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:78b5518a9ec8ada78168999211660d728ed83da7441d5695134c15e277245ad4
           imagePullPolicy: IfNotPresent
           command: ["/bin/bash", "-ec"]
           args: ["/launch/launch-rank.sh"]
@@ -365,6 +365,10 @@ spec:
             # 104 GiB, leaving ~18 GiB for OS, juicefs, pinned expert
             # streams, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "104G"}
+            # Join patience: engine const is 10s (bare-metal assumption);
+            # network-storage loads finish minutes apart across ranks.
+            # 1800s lets every rank finish its warm load and join.
+            - {name: TESSERA_JOIN_PATIENCE, value: "1800"}
           startupProbe:
             httpGet: {path: /health, port: http}
             periodSeconds: 10
@@ -420,7 +424,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "10"}
+      annotations: {lane.homelab.io/script-rev: "11"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -437,7 +441,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       initContainers:
         - name: reclaim-vm-cache
-          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:78b5518a9ec8ada78168999211660d728ed83da7441d5695134c15e277245ad4
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -462,7 +466,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: tesserax
-          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:78b5518a9ec8ada78168999211660d728ed83da7441d5695134c15e277245ad4
           imagePullPolicy: IfNotPresent
           command: ["/bin/bash", "-ec"]
           args: ["/launch/launch-rank.sh"]
@@ -482,6 +486,10 @@ spec:
             # 104 GiB, leaving ~18 GiB for OS, juicefs, pinned expert
             # streams, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "104G"}
+            # Join patience: engine const is 10s (bare-metal assumption);
+            # network-storage loads finish minutes apart across ranks.
+            # 1800s lets every rank finish its warm load and join.
+            - {name: TESSERA_JOIN_PATIENCE, value: "1800"}
           resources:
             requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
             limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
@@ -523,7 +531,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "10"}
+      annotations: {lane.homelab.io/script-rev: "11"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -540,7 +548,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       initContainers:
         - name: reclaim-vm-cache
-          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:78b5518a9ec8ada78168999211660d728ed83da7441d5695134c15e277245ad4
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -565,7 +573,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: tesserax
-          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:78b5518a9ec8ada78168999211660d728ed83da7441d5695134c15e277245ad4
           imagePullPolicy: IfNotPresent
           command: ["/bin/bash", "-ec"]
           args: ["/launch/launch-rank.sh"]
@@ -585,6 +593,10 @@ spec:
             # 104 GiB, leaving ~18 GiB for OS, juicefs, pinned expert
             # streams, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "104G"}
+            # Join patience: engine const is 10s (bare-metal assumption);
+            # network-storage loads finish minutes apart across ranks.
+            # 1800s lets every rank finish its warm load and join.
+            - {name: TESSERA_JOIN_PATIENCE, value: "1800"}
           resources:
             requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
             limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}
@@ -626,7 +638,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "10"}
+      annotations: {lane.homelab.io/script-rev: "11"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -643,7 +655,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       initContainers:
         - name: reclaim-vm-cache
-          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:78b5518a9ec8ada78168999211660d728ed83da7441d5695134c15e277245ad4
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -668,7 +680,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: tesserax
-          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:78b5518a9ec8ada78168999211660d728ed83da7441d5695134c15e277245ad4
           imagePullPolicy: IfNotPresent
           command: ["/bin/bash", "-ec"]
           args: ["/launch/launch-rank.sh"]
@@ -688,6 +700,10 @@ spec:
             # 104 GiB, leaving ~18 GiB for OS, juicefs, pinned expert
             # streams, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "104G"}
+            # Join patience: engine const is 10s (bare-metal assumption);
+            # network-storage loads finish minutes apart across ranks.
+            # 1800s lets every rank finish its warm load and join.
+            - {name: TESSERA_JOIN_PATIENCE, value: "1800"}
           resources:
             requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
             limits: {cpu: "16", memory: 96Gi, nvidia.com/gpu: "1"}

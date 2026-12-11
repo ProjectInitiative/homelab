@@ -27,7 +27,7 @@ FAST_INTERVAL=${FAST_INTERVAL:-3}  # sampling interval under WARN_GIB
 SNAPSHOT_EVERY=${SNAPSHOT_EVERY:-60}  # full snapshot cadence under WARN (s)
 KILL_ENABLED=${KILL_ENABLED:-1}    # 1 = kill ranks; 0 = observe only (log WOULD KILL)
 HIST=${HIST:-/var/lib/llm-test/memguard/history.log}
-LANE_PAT='tensorfold|tf-dsv41|vllm'  # process cmdline patterns of the lanes
+LANE_PAT='tensorfold|tf-dsv41|vllm|tesserax'  # process cmdline patterns of the lanes
 
 mkdir -p "$(dirname "$HIST")" 2>/dev/null || HIST=/tmp/memguard-history.log
 
@@ -69,7 +69,7 @@ lane_pids() {
   for p in /proc/[0-9]*; do
     comm=$(cat "$p/comm" 2>/dev/null) || continue
     case "$comm" in
-      *tensorfold*|*tf-dsv41*|*vllm*) echo "${p#/proc/}" ;;
+      *tensorfold*|*tf-dsv41*|*vllm*|*tesserax*) echo "${p#/proc/}" ;;
     esac
   done
 }
