@@ -289,14 +289,19 @@ kind: Deployment
 metadata:
   name: ergo-tessera-head
   namespace: llm-test
-  labels: {app: ergo-tessera-head, lane: ergo-tessera}
+  # serving.homelab.io/alias: dgx-spark — the tessera head takes over the shared
+  # backend alias (the 1104 GLM lane is demoted to 0 replicas). Without this
+  # label the alias Service has no endpoints and Conductor's qualification
+  # (which probes /health via the Service) can never complete. Matches the
+  # MW routing.selector; the 1104 lane's template carries the same pattern.
+  labels: {app: ergo-tessera-head, lane: ergo-tessera, serving.homelab.io/alias: dgx-spark}
 spec:
   strategy: {type: Recreate}
   selector:
     matchLabels: {app: ergo-tessera-head}
   template:
     metadata:
-      labels: {app: ergo-tessera-head, lane: ergo-tessera}
+      labels: {app: ergo-tessera-head, lane: ergo-tessera, serving.homelab.io/alias: dgx-spark}
       annotations: {lane.homelab.io/script-rev: "11"}
     spec:
       priorityClassName: llm-serving-critical
