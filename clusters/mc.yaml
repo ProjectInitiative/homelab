@@ -343,13 +343,22 @@ apps:
           # DGX (ring silently lost) and the arm64 image on capstans (exec
           # format crash).
           #
-          # Patch 1 — the model cache volume: DGX ring member, gcache image
-          # (multi-arch index digest 6aaf22da, resolves per-node arch
-          # naturally), hostNetwork, passphrase env.
+          # Patch 1 — the model cache volume: DGX ring member, gcache image.
+          # 2026-12-11: bumped 6aaf22da -> 37e16868 (fresh/gcache-distributed-2026-12,
+          # juicefs PR #4): adds owner-directed persistence (object-store fallback
+          # reads push the block to its hash-owner, so the ring converges to one
+          # copy instead of every reader caching reader-local), background-sweep
+          # capacity eviction (cache grown beyond cache-size now re-evicts without
+          # new adds), and degraded-read = object-store fallback instead of
+          # cluster-wide EIO when a ring member is down. Arm64-only pin (this
+          # ring is DGX-only). Digest verified via registry API:
+          #   arm64 sha256:ad6dd3938bd052c3714c5669a4bbfeda18f6625673ffea0660cd2ad22660c82c
+          #   amd64 sha256:cb290052e65a1a4da31f1e27fcfbed5acd2dc46b5e199df23ea67d32738c4e7e
+          # (amd64 available for future capstan rings; not pinned anywhere yet.)
           - pvcSelector:
               matchName: model-cache-ephemeral-v2
               matchStorageClassName: juicefs-cache-sc
-            ceMountImage: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:6aaf22da@sha256:6be0d28b164dd51fec49b9a36877dbc34e604fdfecc86d8c03a34c5a5abdeb19
+            ceMountImage: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:37e16868-arm64@sha256:ad6dd3938bd052c3714c5669a4bbfeda18f6625673ffea0660cd2ad22660c82c
             hostNetwork: true
             dnsPolicy: ClusterFirstWithHostNet
             resources:
