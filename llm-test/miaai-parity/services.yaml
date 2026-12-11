@@ -13,17 +13,16 @@ data:
       # placed active GLM head through its ClusterIP Service.
       - model_name: dgx-spark
         litellm_params:
-          model: hosted_vllm/GLM-5.3-Flash-EXL3
+          # 2026-12-11: the resident lane is now ergo-tessera (Amazon Ergo,
+          # 1.1T MoE on 4x DGX Sparks, k3/TP=4). The backend serves model id
+          # "Amazon-Ergo" with a 32,768-token window (32k slots, kv fp8).
+          model: openai/Amazon-Ergo
           api_base: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1
           api_key: sk-local
-        # Match the manually deployed TensorFold v14 launch contract.
-        # max_input_tokens is the authoritative prompt/context limit; the
-        # backend currently serves a 512,000-token window and 32,768-token
-        # generation cap.
         model_info:
-          max_input_tokens: 512000
-          max_output_tokens: 32768
-          max_tokens: 512000
+          max_input_tokens: 28672
+          max_output_tokens: 4096
+          max_tokens: 32768
       - model_name: qwen3.8-flash-next-halogen
         litellm_params:
           model: openai/qwen3.8-flash-next-halogen
@@ -35,7 +34,7 @@ data:
       # policy per request and keep a fallback if the gate breaks.
       - model_name: dgx-spark-gated
         litellm_params:
-          model: hosted_vllm/GLM-5.3-Flash-EXL3
+          model: openai/Amazon-Ergo
           api_base: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1
           api_key: sk-local
         model_info:
