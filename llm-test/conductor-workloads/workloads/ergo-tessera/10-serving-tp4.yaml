@@ -202,7 +202,7 @@ data:
       sleep 5
     done
     peers=$(/launch/discover-peers.sh)
-    echo "rank $rank: peers=$peers manifest=exlr8-2p5 draft=none sums=arx/verbs-mlx5 moe=ep reads=direct"
+    echo "rank $rank: peers=$peers manifest=exlr8-2p5 draft=none sums=arx/verbs-mlx5_0 moe=ep reads=direct"
     if [ "$rank" != "0" ]; then
       # head entry is "ip:29600"; strip the port or /dev/tcp parses
       # "10.42.5.27:29600" as a hostname and the probe never resolves
@@ -264,7 +264,6 @@ data:
       done
     fi
     export HF_HOME=/models/.cache/huggingface HF_HUB_OFFLINE=1 HOME=/cache
-    export TESSERA_READS=direct
     # --allow-weight-streaming: TP=4 pins ~127 GiB/rank of experts; the
     # pager pages cold experts between the pinned host set and the hot
     # VRAM cache. NOTE: pinned + dense + KV + activations is TIGHT on
@@ -277,10 +276,10 @@ data:
       --manifest exlr8-2p5 --served-model-name Amazon-Ergo \
       --host 0.0.0.0 --port 8000 \
       --rank "$rank" --peers "$peers" \
-      --moe ep --sums arx --verbs mlx5 --sum-wire fp8 \
+      --moe ep --sums arx --verbs mlx5_0 --sum-wire fp8 \
       --max-model-len 524288 --slots 6 --kv-dtype fp8 \
       --max-batch-rows 2048 --reuse-prefix \
-      --kernel-cache /kernels
+      --kernel-cache /kernels --reads direct
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -300,7 +299,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera, serving.homelab.io/alias: dgx-spark}
-      annotations: {lane.homelab.io/script-rev: "13"}
+      annotations: {lane.homelab.io/script-rev: "14"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -427,7 +426,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "13"}
+      annotations: {lane.homelab.io/script-rev: "14"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -534,7 +533,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "13"}
+      annotations: {lane.homelab.io/script-rev: "14"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -641,7 +640,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "13"}
+      annotations: {lane.homelab.io/script-rev: "14"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
