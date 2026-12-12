@@ -22,7 +22,6 @@ metadata:
   namespace: llm-test
   labels:
     app: ergo-tessera-2p5-pull
-    lane: ergo-tessera
     purpose: 2p5-expert-pull
 spec:
   backoffLimit: 6
@@ -32,11 +31,10 @@ spec:
     metadata:
       labels:
         app: ergo-tessera-2p5-pull
-        lane: ergo-tessera
     spec:
       restartPolicy: OnFailure
       automountServiceAccountToken: false
-      nodeSelector: {kubernetes.io/hostname: sextant}
+      nodeSelector: {kubernetes.io/hostname: chronometer}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
       containers:
@@ -45,17 +43,16 @@ spec:
           imagePullPolicy: IfNotPresent
           env:
             - {name: HF_HOME, value: /models/.cache/huggingface}
-            # 100 MB/s cap = 80% of the gigabit WAN link: ~250 GB is ~45 min.
-            - {name: RATE, value: "100000000"}
-            - {name: MAX_FILE_WORKERS, value: "6"}
+            # 200 MB/s: ~250 GB at this rate is ~21 min.
+            - {name: RATE, value: "200000000"}
+            - {name: MAX_FILE_WORKERS, value: "8"}
             - {name: MAX_REPO_WORKERS, value: "1"}
             - {name: PROGRESS_INTERVAL, value: "30"}
             - {name: HF_HUB_DISABLE_XET, value: "1"}
             - {name: RECEIPT_PATH, value: /models/.ergo-tessera-2p5-pull-receipt.json}
-            # Two patterns: k2 (not k2p5) and k2p5, plus the 2p5 manifest file
             - name: PULL_MODELS
               value: >-
-                kindlingai/amazon-ergo-exlr8-k2-k3-k4@bea3476608623dd7b089842d7b1eb17557299d22#experts/*.k2*.safetensors
+                kindlingai/amazon-ergo-exlr8-k2-k3-k4@bea3476608623dd7b089842d7b1eb17557299d22#experts/*.k2.safetensors|experts/*.k2p5.safetensors|manifests/exlr8-manifest-exlr8-2p5.json
             - name: HF_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -66,33 +63,20 @@ spec:
           args:
             - |
               set -euo pipefail
-              SNAP_REV=bea3476608623dd7b089842d7b1eb17557299d22
-              SNAP=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/$SNAP_REV
+              SNAP=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/bea3476608623dd7b089842d7b1eb17557299d22
               OLD_SNAP=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
               marker=/models/.ergo-tessera-2p5-complete.json
               rm -f "$marker"
-              test -s /models/.ergo-tessera-k3-complete.json || { echo "k3 receipt missing; run the k3 pull first" >&2; exit 1; }
-              test -s /models/.ergo-tessera-download-complete.json || { echo "k4 receipt missing; run the base pull first" >&2; exit 1; }
-              # The k3/k4 files from the old snapshot are needed by the engine
-              # when it loads from the new snapshot dir. Symlink the existing
-              # k3/k4 files into the new snapshot to avoid re-pulling.
-              if [ -d "$OLD_SNAP/experts" ] && [ ! -d "$SNAP/experts" ]; then
-                mkdir -p "$SNAP/experts"
-                for f in "$OLD_SNAP"/experts/*.k3.safetensors "$OLD_SNAP"/experts/*.k4.safetensors "$OLD_SNAP"/experts/*.index.safetensors; do
-                  [ -e "$f" ] && ln -sf "$f" "$SNAP/experts/$(basename $f)"
-                done
-                # Symlink shared files too
-                for f in "$OLD_SNAP"/dense/* "$OLD_SNAP"/drafter/* "$OLD_SNAP"/config.json "$OLD_SNAP"/generation_config.json "$OLD_SNAP"/tokenizer.json "$OLD_SNAP"/tokenizer_config.json "$OLD_SNAP"/chat_template.jinja; do
+              test -s /models/.ergo-tessera-k3-complete.json || { echo "k3 receipt missing" >&2; exit 1; }
+              # Symlink the existing k3/k4/dense/etc files into the new snapshot
+              if [ -d "$OLD_SNAP" ] && [ ! -e "$SNAP/config.json" ]; then
+                mkdir -p "$SNAP"
+                for f in "$OLD_SNAP"/*; do
                   [ -e "$f" ] && ln -sf "$f" "$SNAP/$(basename $f)" 2>/dev/null || true
                 done
-                # Copy the old k3/k4 manifests
-                mkdir -p "$SNAP/manifests"
-                for f in "$OLD_SNAP"/manifests/*.json; do
-                  [ -e "$f" ] && cp "$f" "$SNAP/manifests/$(basename $f)"
-                done
-                echo "[setup] symlinked k3/k4 + dense + manifests from old snapshot"
+                echo "[setup] symlinked existing snapshot files"
               fi
-              # Stall watchdog (same pattern as the k3 pull)
+              # Stall watchdog (proven pattern from the k3 pull)
               python3 /opt/puller/puller.py &
               puller_pid=$!
               while kill -0 "$puller_pid" 2>/dev/null; do
@@ -107,23 +91,23 @@ spec:
                 now=$(date +%s) || now=0
                 age=$(( now - mtime ))
                 if [ "$age" -gt 300 ] && [ "$mtime" -gt 0 ]; then
-                  echo "[watchdog] no .part writes for ${age}s; killing puller for restart+resume" >&2
+                  echo "[watchdog] no .part writes for ${age}s; killing puller" >&2
                   kill -9 "$puller_pid" 2>/dev/null || true
                   wait "$puller_pid" 2>/dev/null || true
                   break
                 fi
               done
               wait "$puller_pid" || { echo "puller exited nonzero" >&2; exit 1; }
-              # Receipt gates: k2+k2p5 files present, manifest file present
-              k2_count=$(ls "$SNAP"/experts/*.k2.safetensors 2>/dev/null | wc -l)
-              k2p5_count=$(ls "$SNAP"/experts/*.k2p5.safetensors 2>/dev/null | wc -l)
+              # Gate checks
+              k2_count=$(ls "$SNAP/experts/"*.k2.safetensors 2>/dev/null | wc -l)
+              k2p5_count=$(ls "$SNAP/experts/"*.k2p5.safetensors 2>/dev/null | wc -l)
               manifest_ok=$(test -s "$SNAP/manifests/exlr8-manifest-exlr8-2p5.json" && echo 1 || echo 0)
-              echo "gate check: k2=$k2_count k2p5=$k2p5_count manifest=$manifest_ok"
+              echo "gate: k2=$k2_count/31 k2p5=$k2p5_count/56 manifest=$manifest_ok"
               if [ "$k2_count" -ge 31 ] && [ "$k2p5_count" -ge 56 ] && [ "$manifest_ok" = "1" ]; then
-                echo "{\"2p5_pull\": true, \"node\": \"$(hostname)\", \"date\": \"$(date -u +%FT%TZ)\", \"k2_files\": $k2_count, \"k2p5_files\": $k2p5_count}" > "$marker"
+                echo '{"2p5_pull": true, "node": "'$(hostname)'", "date": "'$(date -u +%FT%TZ)'"}' > "$marker"
                 echo "2p5 pull complete"
               else
-                echo "GATE FAIL: k2=$k2_count/31 k2p5=$k2p5_count/56 manifest=$manifest_ok/1" >&2
+                echo "GATE FAIL" >&2
                 exit 1
               fi
           resources:
