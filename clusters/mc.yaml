@@ -361,16 +361,19 @@ apps:
             ceMountImage: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:37e16868-arm64@sha256:ad6dd3938bd052c3714c5669a4bbfeda18f6625673ffea0660cd2ad22660c82c
             hostNetwork: true
             dnsPolicy: ClusterFirstWithHostNet
+            # 2026-12-12: 2p5 expert reads OOMKilled this mount at 6Gi and
+            # disconnected FUSE on the rank nodes. Bound read concurrency to
+            # reduce mount memory rather than raising node-level memory use.
             resources:
               requests: {memory: 2Gi}
               limits: {memory: 6Gi}
             mountOptions:
               - cache-dir=/mnt/jfs-cache
               - cache-size=550000
-              - prefetch=8
-              - max-readahead=256M
-              - buffer-size=1G
-              - max-downloads=200
+              - prefetch=4
+              - max-readahead=128M
+              - buffer-size=512M
+              - max-downloads=64
               - cache-eviction=lru
               - cache-group=dgx-model-cache-ephemeral
               - group-listen=:13913
