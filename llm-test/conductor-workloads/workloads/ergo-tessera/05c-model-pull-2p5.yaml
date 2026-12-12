@@ -55,7 +55,7 @@ spec:
             # Two patterns: k2 (not k2p5) and k2p5, plus the 2p5 manifest file
             - name: PULL_MODELS
               value: >-
-                kindlingai/amazon-ergo-exlr8-k2-k3-k4@bea3476608623dd7b089842d7b1eb17557299d22#experts/*.k2.safetensors kindlingai/amazon-ergo-exlr8-k2-k3-k4@bea3476608623dd7b089842d7b1eb17557299d22#experts/*.k2p5.safetensors kindlingai/amazon-ergo-exlr8-k2-k3-k4@bea3476608623dd7b089842d7b1eb17557299d22#manifests/exlr8-manifest-exlr8-2p5.json
+                kindlingai/amazon-ergo-exlr8-k2-k3-k4@bea3476608623dd7b089842d7b1eb17557299d22#experts/*.k2*.safetensors
             - name: HF_TOKEN
               valueFrom:
                 secretKeyRef:
