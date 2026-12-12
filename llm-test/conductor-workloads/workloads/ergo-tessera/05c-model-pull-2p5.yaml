@@ -3,7 +3,7 @@
 # the operator applies it by hand.
 #
 #   kubectl apply -f llm-test/conductor-workloads/workloads/ergo-tessera/05c-model-pull-2p5.yaml
-#   kubectl -n llm-test logs -f job/ergo-tessera-2p5-pull-v1
+#   kubectl -n llm-test logs -f job/ergo-tessera-2p5-pull-v5
 #
 # WHY 2p5: the upstream recipe (amazon-ergo-exlr8-tessera-4x-spark) uses the
 # exlr8-2p5 manifest — a mixed-width profile with up/down weights at k2/k2p5/k3
@@ -18,13 +18,14 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: ergo-tessera-2p5-pull-v1
+  name: ergo-tessera-2p5-pull-v5
   namespace: llm-test
   labels:
     app: ergo-tessera-2p5-pull
     purpose: 2p5-expert-pull
 spec:
-  backoffLimit: 6
+  # Keep the failed attempt's logs and avoid retry storms; .part files resume on rerun.
+  backoffLimit: 0
   activeDeadlineSeconds: 28800
   ttlSecondsAfterFinished: 604800
   template:
@@ -32,8 +33,16 @@ spec:
       labels:
         app: ergo-tessera-2p5-pull
     spec:
-      restartPolicy: OnFailure
+      restartPolicy: Never
       automountServiceAccountToken: false
+      # CoreDNS intermittently returns EAI_AGAIN here; public IPv4 resolvers
+      # passed repeated in-cluster Hugging Face HTTPS checks.
+      dnsPolicy: None
+      dnsConfig:
+        nameservers: [1.1.1.1, 8.8.8.8]
+        options:
+          - {name: timeout, value: "2"}
+          - {name: attempts, value: "1"}
       nodeSelector: {kubernetes.io/hostname: chronometer}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
@@ -43,9 +52,9 @@ spec:
           imagePullPolicy: IfNotPresent
           env:
             - {name: HF_HOME, value: /models/.cache/huggingface}
-            # 200 MB/s: ~250 GB at this rate is ~21 min.
-            - {name: RATE, value: "200000000"}
-            - {name: MAX_FILE_WORKERS, value: "8"}
+            # 100 MB/s with 4 concurrent files: resumable without overwhelming the cache filesystem.
+            - {name: RATE, value: "100000000"}
+            - {name: MAX_FILE_WORKERS, value: "4"}
             - {name: MAX_REPO_WORKERS, value: "1"}
             - {name: PROGRESS_INTERVAL, value: "30"}
             - {name: HF_HUB_DISABLE_XET, value: "1"}
@@ -76,22 +85,37 @@ spec:
                 done
                 echo "[setup] symlinked existing snapshot files"
               fi
-              # Stall watchdog (proven pattern from the k3 pull)
-              python3 /opt/puller/puller.py &
-              puller_pid=$!
-              while kill -0 "$puller_pid" 2>/dev/null; do
-                sleep 30
-                parts=$(ls "$SNAP"/experts/*.part 2>/dev/null | wc -l) || true
-                [ "${parts:-0}" -gt 0 ] || continue
-                mtime=0
-                for f in "$SNAP"/experts/*.part; do
-                  m=$(stat -c %Y "$f" 2>/dev/null) || m=0
-                  [ "$m" -gt "$mtime" ] && mtime=$m
+              # Progress watchdog: .part mtimes on JuiceFS can predate this Job
+              # by hours, so compare aggregate bytes from a fresh baseline rather
+              # than treating old mtimes on resumable files as a stall.
+              # Hugging Face DNS/network failures are transient in this cluster;
+              # the puller preserves .part files, so retry the whole idempotent
+              # operation instead of burning a Job backoff attempt.
+              (
+                for attempt in $(seq 1 12); do
+                  echo "[retry] pull attempt ${attempt}/12"
+                  if python3 /opt/puller/puller.py; then exit 0; else status=$?; fi
+                  [ "$attempt" -lt 12 ] || exit "$status"
+                  delay=$((attempt * 15))
+                  [ "$delay" -le 180 ] || delay=180
+                  echo "[retry] pull failed; resuming partial files in ${delay}s" >&2
+                  sleep "$delay"
                 done
-                now=$(date +%s) || now=0
-                age=$(( now - mtime ))
-                if [ "$age" -gt 300 ] && [ "$mtime" -gt 0 ]; then
-                  echo "[watchdog] no .part writes for ${age}s; killing puller" >&2
+              ) &
+              puller_pid=$!
+              last_bytes=-1
+              last_progress=$(date +%s)
+              while kill -0 "$puller_pid" 2>/dev/null; do
+                sleep 60
+                current_bytes=$(find -L "$SNAP/experts" -maxdepth 1 -type f -name '*.part' -printf '%s\\n' 2>/dev/null | awk '{s += $1} END {printf "%.0f", s}')
+                current_bytes=${current_bytes:-0}
+                now=$(date +%s)
+                if [ "$current_bytes" != "$last_bytes" ]; then
+                  last_bytes=$current_bytes
+                  last_progress=$now
+                  echo "[watchdog] resumable partial bytes=${current_bytes}"
+                elif [ $((now - last_progress)) -gt 900 ]; then
+                  echo "[watchdog] no partial-byte progress for 900s; killing puller" >&2
                   kill -9 "$puller_pid" 2>/dev/null || true
                   wait "$puller_pid" 2>/dev/null || true
                   break

@@ -1,10 +1,12 @@
 # ergo-tessera — Phase 2b: upstream recipe config (exlr8-2p5, EP over RoCE, 512K/6 slots)
 
-**Status: 2p5 pull staged + serving config update.** The lane is stable at k3/TP=4/32K×2.
-This PR moves it to the upstream recipe config: `exlr8-2p5` mixed-width manifest (2.5-bit),
+**Status: 2p5 pull complete; all four local stages complete; serving change pending PR sync.**
+The live lane is still k3/TP=4/32K×2. This PR moves it to the `exlr8-2p5` mixed-width manifest (2.5-bit),
 `moe ep` (expert-parallel over the C7 fabric), `sums arx --sum-wire fp8` (RDMA collectives),
-`--max-model-len 524288 --slots 6` with the dynamic KV pool. Same checkpoint repo, newer
-revision `bea34766` adds the 2p5 manifest + k2/k2p5 expert files.
+`--max-model-len 524288 --slots 6` with the dynamic KV pool. The engine budget is capped at
+108 GiB with a 112 GiB Kubernetes memory limit per rank; CPU is capped at 6. Speculative
+drafting is deferred because adaptive draft runners may each instantiate their own memory
+budget. Same checkpoint repo, newer revision `bea34766` adds the 2p5 manifest + k2/k2p5 files.
 
 ## What changed
 
@@ -24,9 +26,9 @@ The serving config switches to the upstream recipe:
 | `--sums` | `host` | `arx --sum-wire fp8` |
 | `--max-model-len` | `32768` | `524288` |
 | `--slots` | `2` | `6` |
-| `--draft` | none | `auto` |
+| `--draft` | none | deferred for memory safety |
 | `--reuse-prefix` | not set | `true` |
-| `TESSERA_MEMORY` | `104G` | `120G` (hard cap — queues admission) |
+| `TESSERA_MEMORY` | `104G` | `108G` planner budget; `112Gi` container hard limit |
 | Engine | v0.6.10-fork | same fork (patience + flag + EINTR fixes carry) |
 
 ### memguard
@@ -37,14 +39,14 @@ The `dgx-spark` model entry needs `max_input_tokens` updated from 28672 to ~5079
 (512K minus headroom). The `max_model_len` the backend serves will be 524288.
 
 ### Model staging
-The node-local stage (`/models-local/ergo-k3`) carries the dense/vocab load-phase
-files. The exlr8-2p5 manifest needs the same dense files but may reference different
-expert indices. The warm ring carries the k3/k4 expert files; the k2/k2p5 files need
-warming after the pull.
+The one-shot `08-model-stage-local-2p5.yaml` creates `/models-local/ergo-2p5` on all four
+DGX nodes by hard-linking the existing local dense/tokenizer stage, copying the 2p5
+manifest, and linking experts back to the model-cache PVC. All four stage Jobs completed.
+The k2/k2p5 experts are served by the shared model-cache ring.
 
 ## Rollout
 
-1. Apply the 05c pull Job → wait for the 2p5 receipt (~45 min)
-2. Merge this PR → Argo syncs conductor-workloads → script-rev 12 rolls pods
-3. Kernel cache invalidates (new manifest = new plan shapes) → first load compiles
-4. Join with 1800s patience → serve at 512K/6 slots
+1. 2p5 pull completed with gates k2=31/31, k2p5=56/56, manifest present; cache PVC expanded to 4Ti after quota exhaustion.
+2. Four `ergo-2p5` node-local stage Jobs completed.
+3. Merge this PR → Argo syncs conductor-workloads → script-rev 12 rolls pods.
+4. New manifest invalidates kernel plans; first load compiles. Qualify health and a bounded request before routing traffic.
