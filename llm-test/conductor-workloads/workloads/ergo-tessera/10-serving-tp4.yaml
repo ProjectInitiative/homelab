@@ -278,9 +278,10 @@ data:
     fi
     export HF_HOME=/models/.cache/huggingface HF_HUB_OFFLINE=1 HOME=/cache
     # Do not enable --allow-weight-streaming: its pinned-host allocation
-    # OOMKilled ranks under the 112Gi cgroup limit (2026-12-12). The no-stream
-    # plan needs 110.60Gi; 111G leaves ~1.4Gi under the 112Gi hard limit.
-    # Keep batch rows at 1024 for runtime workspace; context and six slots stay fixed.
+    # OOMKilled ranks under the 112Gi cgroup limit (2026-12-12). The 110.60Gi
+    # no-stream plan exceeds 108G; the 111G attempt coincided with host
+    # MemAvailable below 1Gi and nodes going NotReady. Keep 108G until a
+    # smaller plan is proven. 1024 batch rows only bounds runtime workspace.
     # Speculative drafting stays off for the first 2p5 rollout: adaptive
     # draft variants may each instantiate a runner with its own memory budget,
     # defeating the per-rank planner cap. Re-enable only after profiling.
@@ -314,7 +315,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera, serving.homelab.io/alias: dgx-spark}
-      annotations: {lane.homelab.io/script-rev: "23"}
+      annotations: {lane.homelab.io/script-rev: "24"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -393,8 +394,8 @@ spec:
             # I/O errors, thrash). Cap the budget explicitly: plan+cache
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
-            - {name: TESSERA_MEMORY, value: "111G"}
-            - {name: TESSERA_COHORT, value: "23"}
+            - {name: TESSERA_MEMORY, value: "108G"}
+            - {name: TESSERA_COHORT, value: "24"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -454,7 +455,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "23"}
+      annotations: {lane.homelab.io/script-rev: "24"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -527,8 +528,8 @@ spec:
             # I/O errors, thrash). Cap the budget explicitly: plan+cache
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
-            - {name: TESSERA_MEMORY, value: "111G"}
-            - {name: TESSERA_COHORT, value: "23"}
+            - {name: TESSERA_MEMORY, value: "108G"}
+            - {name: TESSERA_COHORT, value: "24"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -574,7 +575,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "23"}
+      annotations: {lane.homelab.io/script-rev: "24"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -647,8 +648,8 @@ spec:
             # I/O errors, thrash). Cap the budget explicitly: plan+cache
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
-            - {name: TESSERA_MEMORY, value: "111G"}
-            - {name: TESSERA_COHORT, value: "23"}
+            - {name: TESSERA_MEMORY, value: "108G"}
+            - {name: TESSERA_COHORT, value: "24"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -694,7 +695,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "23"}
+      annotations: {lane.homelab.io/script-rev: "24"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -767,8 +768,8 @@ spec:
             # I/O errors, thrash). Cap the budget explicitly: plan+cache
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
-            - {name: TESSERA_MEMORY, value: "111G"}
-            - {name: TESSERA_COHORT, value: "23"}
+            - {name: TESSERA_MEMORY, value: "108G"}
+            - {name: TESSERA_COHORT, value: "24"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
