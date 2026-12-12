@@ -3,22 +3,24 @@
 # the operator applies it by hand.
 #
 #   kubectl apply -f llm-test/conductor-workloads/workloads/ergo-tessera/05c-model-pull-2p5.yaml
-#   kubectl -n llm-test logs -f job/ergo-tessera-2p5-pull-v5
+#   kubectl -n llm-test logs -f job/ergo-tessera-2p5-pull-v6
 #
 # WHY 2p5: the upstream recipe (amazon-ergo-exlr8-tessera-4x-spark) uses the
 # exlr8-2p5 manifest — a mixed-width profile with up/down weights at k2/k2p5/k3
 # per layer, shared expert at k4. This is the config Kindling measured at 128K
-# context, 10 slots, 36.5 tok/s code, 92.3 aggregate. The checkpoint revision
-# bea34766 adds the exlr8-manifest-exlr8-2p5.json + k2/k2p5 expert files.
+# context, 10 slots, 36.5 tok/s code, 92.3 aggregate. Checkpoint revision
+# bea34766 adds the 2p5 manifest, k2/k2p5 weights, and updated per-layer index
+# metadata. The previous pull omitted indexes; old b80b snapshot symlinks
+# advertise widths 2/3/4 instead of 2.5/3.0.
 #
-# Pull: 31 k2 files (~67 GB) + 56 k2p5 files (~183 GB) + the 2p5 manifest =
-# ~250 GB total. ~45 min at the 100 MB/s cap.
+# Pull: 31 k2 files (~67 GB) + 56 k2p5 files (~183 GB) + 63 updated index files
+# + the 2p5 manifest. ~45 min at the 100 MB/s cap.
 # The k3/k4 files we already have cover the remaining layers.
 ---
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: ergo-tessera-2p5-pull-v5
+  name: ergo-tessera-2p5-pull-v6
   namespace: llm-test
   labels:
     app: ergo-tessera-2p5-pull
@@ -61,7 +63,7 @@ spec:
             - {name: RECEIPT_PATH, value: /models/.ergo-tessera-2p5-pull-receipt.json}
             - name: PULL_MODELS
               value: >-
-                kindlingai/amazon-ergo-exlr8-k2-k3-k4@bea3476608623dd7b089842d7b1eb17557299d22#experts/*.k2.safetensors|experts/*.k2p5.safetensors|manifests/exlr8-manifest-exlr8-2p5.json
+                kindlingai/amazon-ergo-exlr8-k2-k3-k4@bea3476608623dd7b089842d7b1eb17557299d22#experts/*.k2.safetensors|experts/*.k2p5.safetensors|experts/*.index.safetensors|manifests/exlr8-manifest-exlr8-2p5.json
             - name: HF_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -77,14 +79,29 @@ spec:
               marker=/models/.ergo-tessera-2p5-complete.json
               rm -f "$marker"
               test -s /models/.ergo-tessera-k3-complete.json || { echo "k3 receipt missing" >&2; exit 1; }
-              # Symlink the existing k3/k4/dense/etc files into the new snapshot
+              # Reuse unchanged files without aliasing the experts directory: refreshed
+              # index files must land in the new snapshot, never overwrite old cache data.
               if [ -d "$OLD_SNAP" ] && [ ! -e "$SNAP/config.json" ]; then
                 mkdir -p "$SNAP"
                 for f in "$OLD_SNAP"/*; do
-                  [ -e "$f" ] && ln -sf "$f" "$SNAP/$(basename $f)" 2>/dev/null || true
+                  [ -e "$f" ] || continue
+                  [ "$(basename "$f")" = experts ] && continue
+                  ln -sf "$f" "$SNAP/$(basename "$f")" 2>/dev/null || true
                 done
-                echo "[setup] symlinked existing snapshot files"
+                echo "[setup] symlinked unchanged top-level snapshot files"
               fi
+              # v5 linked the whole experts directory to OLD_SNAP. Replace only that
+              # snapshot pointer with per-file links, preserving every old index file.
+              if [ -L "$SNAP/experts" ]; then rm "$SNAP/experts"; fi
+              mkdir -p "$SNAP/experts"
+              for f in "$OLD_SNAP"/experts/*; do
+                [ -e "$f" ] || continue
+                name=$(basename "$f")
+                [ -e "$SNAP/experts/$name" ] || ln -s "$f" "$SNAP/experts/$name"
+              done
+              # Force the 63 revision-specific indexes to download into this snapshot,
+              # even if a stale symlink happens to have the same byte size.
+              find "$SNAP/experts" -maxdepth 1 -name 'exlr8-layer-*.index.safetensors' -delete
               # Progress watchdog: .part mtimes on JuiceFS can predate this Job
               # by hours, so compare aggregate bytes from a fresh baseline rather
               # than treating old mtimes on resumable files as a stall.
@@ -125,9 +142,22 @@ spec:
               # Gate checks
               k2_count=$(ls "$SNAP/experts/"*.k2.safetensors 2>/dev/null | wc -l)
               k2p5_count=$(ls "$SNAP/experts/"*.k2p5.safetensors 2>/dev/null | wc -l)
+              index_count=$(ls "$SNAP/experts/"*.index.safetensors 2>/dev/null | wc -l)
+              index_k2p5_count=$(python3 - "$SNAP/experts" <<'PY'
+              import glob, json, os, struct, sys
+              count = 0
+              for path in glob.glob(os.path.join(sys.argv[1], "exlr8-layer-*.index.safetensors")):
+                  with open(path, "rb") as f:
+                      header_size = struct.unpack("<Q", f.read(8))[0]
+                      metadata = json.loads(f.read(header_size)).get("__metadata__", {})
+                  if "2.5" in {width.strip() for width in metadata.get("widths", "").split(",")}:
+                      count += 1
+              print(count)
+              PY
+              )
               manifest_ok=$(test -s "$SNAP/manifests/exlr8-manifest-exlr8-2p5.json" && echo 1 || echo 0)
-              echo "gate: k2=$k2_count/31 k2p5=$k2p5_count/56 manifest=$manifest_ok"
-              if [ "$k2_count" -ge 31 ] && [ "$k2p5_count" -ge 56 ] && [ "$manifest_ok" = "1" ]; then
+              echo "gate: k2=$k2_count/31 k2p5=$k2p5_count/56 indexes=$index_count/63 k2p5-indexes=$index_k2p5_count/56 manifest=$manifest_ok"
+              if [ "$k2_count" -ge 31 ] && [ "$k2p5_count" -ge 56 ] && [ "$index_count" -ge 63 ] && [ "$index_k2p5_count" -ge 56 ] && [ "$manifest_ok" = "1" ]; then
                 echo '{"2p5_pull": true, "node": "'$(hostname)'", "date": "'$(date -u +%FT%TZ)'"}' > "$marker"
                 echo "2p5 pull complete"
               else
