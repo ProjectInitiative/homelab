@@ -135,14 +135,10 @@ metadata:
   namespace: llm-test
   labels: {lane: ergo-tessera}
 data:
-  # Peer discovery: rank order is name-fixed [head, worker-a, worker-b,
-  # worker-c]. Each rank resolves the three OTHER members' headless
-  # Services (retries; publishNotReadyAddresses means DNS answers as soon
-  # as the pod object does) and emits the full ordered peers list,
-  # COMMA-separated (--peers is comma-separated; a space separator makes
-  # serve's parser print usage — fix ebce228, 2026-12-04). getent exits 2
-  # on NXDOMAIN, which would abort the retry loop under set -e, so every
-  # lookup is guarded with || true and judged by empty output (c97f1a5).
+  # Peer discovery: rank order is fixed by service name [head, worker-a,
+  # worker-b, worker-c]. After RecreateTogether, old hostNetwork endpoints
+  # can linger in DNS; resolve only after the four-rank barrier and CoreDNS's
+  # 30s cache TTL, then require one distinct address per rank.
   discover-peers.sh: |
     #!/bin/bash
     set -euo pipefail
@@ -150,16 +146,29 @@ data:
     ns=${POD_NS:?downward API namespace required}
     svcs=(ergo-tessera-head-rendezvous ergo-tessera-worker-a-rendezvous ergo-tessera-worker-b-rendezvous ergo-tessera-worker-c-rendezvous)
     ips=()
-    for i in 0 1 2 3; do
-      if [ "$i" = "$rank" ]; then ips+=("${POD_IP:?downward API podIP required}"); continue; fi
-      ip=''
-      for attempt in $(seq 1 60); do
-        ip=$(getent ahostsv4 "${svcs[$i]}.$ns.svc.cluster.local" 2>/dev/null | awk 'NR==1{print $1; exit}') || true
-        [ -n "$ip" ] && break
-        sleep 10
+    for attempt in $(seq 1 60); do
+      ips=()
+      resolved=1
+      for i in 0 1 2 3; do
+        if [ "$i" = "$rank" ]; then
+          ip=${POD_IP:?downward API podIP required}
+        else
+          mapfile -t answers < <(getent ahostsv4 "${svcs[$i]}.$ns.svc.cluster.local" 2>/dev/null | awk '{print $1}' | sort -u)
+          if [ "${#answers[@]}" -ne 1 ]; then resolved=0; break; fi
+          ip=${answers[0]}
+        fi
+        ips+=("$ip")
       done
-      [ -n "$ip" ] || { echo "peer ${svcs[$i]} never resolved" >&2; exit 1; }
-      ips+=("$ip")
+      if [ "$resolved" -eq 1 ]; then
+        unique=$(printf '%s\n' "${ips[@]}" | sort -u | awk 'END {print NR}')
+        [ "$unique" -eq 4 ] && break
+      fi
+      if [ "$attempt" -eq 60 ]; then
+        echo "rank $rank: peer endpoints not unique after 60 attempts: ${ips[*]}" >&2
+        exit 1
+      fi
+      echo "rank $rank: waiting for one distinct endpoint per rank ($attempt/60)" >&2
+      sleep 10
     done
     # emit the full rank-ordered peers list, comma-separated, port 29600
     joined=$(IFS=,; echo "${ips[*]}")
@@ -203,15 +212,16 @@ data:
       [ "$i" = "120" ] && { echo "rank $rank: mounts never became usable (EIO)" >&2; exit 1; }
       sleep 5
     done
-    peers=$(/launch/discover-peers.sh)
-    echo "rank $rank: peers=$peers manifest=exlr8-2p5 draft=none sums=arx/ring-2rail-gid3 moe=ep reads=direct"
     if [ "$rank" != "0" ]; then
-      # head entry is "ip:29600"; strip the port or /dev/tcp parses
-      # "10.42.5.27:29600" as a hostname and the probe never resolves
-      # (2026-12-05: this silently broke the alignment gate - ranks
-      # probed forever while rank 0 waited 10s and cycled).
-      head_ip=${peers%%,*}
-      head_ip=${head_ip%%:*}
+      # Rank 0 is pinned to sextant, so its hostNetwork IP is stable across
+      # pod replacement; resolve only this address before the join barrier.
+      head_ip=''
+      for attempt in $(seq 1 60); do
+        head_ip=$(getent ahostsv4 "ergo-tessera-head-rendezvous.$POD_NS.svc.cluster.local" 2>/dev/null | awk 'NR==1{print $1; exit}') || true
+        [ -n "$head_ip" ] && break
+        sleep 10
+      done
+      [ -n "$head_ip" ] || { echo "rank 0 service never resolved" >&2; exit 1; }
     else
       head_ip=$POD_IP
     fi
@@ -247,6 +257,11 @@ data:
       [ "$i" = "900" ] && { echo "rank $rank: join barrier timeout ($fresh/4 fresh)" >&2; exit 1; }
       sleep 1
     done
+    # All four new ranks are now present. Let the 30s CoreDNS cache expire,
+    # then resolve the final peers list; old and new endpoints must not mix.
+    sleep 35
+    peers=$(/launch/discover-peers.sh)
+    echo "rank $rank: peers=$peers manifest=exlr8-2p5 draft=none sums=arx/ring-2rail-gid3 moe=ep reads=direct"
     if [ "$rank" != "0" ]; then
       # Probe the head's HTTP port (8000), NOT the meet port (29600):
       # tessera's join expects EVERY connection on 29600 to send the
@@ -304,7 +319,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera, serving.homelab.io/alias: dgx-spark}
-      annotations: {lane.homelab.io/script-rev: "15"}
+      annotations: {lane.homelab.io/script-rev: "16"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -440,7 +455,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "15"}
+      annotations: {lane.homelab.io/script-rev: "16"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -556,7 +571,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "15"}
+      annotations: {lane.homelab.io/script-rev: "16"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -672,7 +687,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "15"}
+      annotations: {lane.homelab.io/script-rev: "16"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
