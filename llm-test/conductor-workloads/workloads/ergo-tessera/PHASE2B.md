@@ -1,6 +1,6 @@
 # ergo-tessera — Phase 2b: upstream recipe config (exlr8-2p5, EP over RoCE, 512K/6 slots)
 
-**Status: 2p5 pull and all four local stages complete; serving remains unhealthy. Root cause isolated; the explicit two-rail RoCE ring fix is prepared and awaits sync.**
+**Status: 2p5 pull and all four local stages complete; explicit RoCE ring and required rank affinity are synced. Serving health qualification is still pending; a stale peer DNS endpoint was observed during the rank-placement rollout, and the script-rev 16 peer-discovery fix awaits sync.**
 The live lane is still k3/TP=4/32K×2. This change moves it to the `exlr8-2p5` mixed-width manifest (2.5-bit),
 `moe ep` (expert-parallel over the C7 fabric), `sums arx --ring mlx5_0:3,mlx5_2:3/mlx5_1:3,mlx5_3:3 --sum-wire fp8` (two-rail RDMA collectives),
 `--max-model-len 524288 --slots 6` with the dynamic KV pool. The engine budget is capped at
@@ -48,5 +48,5 @@ The k2/k2p5 experts are served by the shared model-cache ring.
 
 1. 2p5 pull completed with gates k2=31/31, k2p5=56/56, manifest present; cache PVC expanded to 4Ti after quota exhaustion.
 2. Four `ergo-2p5` node-local stage Jobs completed.
-3. The initial rollout found ARX requires `--verbs` or `--ring`. `--verbs mlx5_0` returned CLI usage: Tessera's automatic GID selection filters on `device/net`, which is empty in the pod-visible sysfs. A CLI probe confirmed explicit GID `3` parses; it is RoCE v2 on all four devices on all nodes. The physical ring is sextant → chronometer → octant → astrolabe → sextant, with rails `mlx5_0/2` toward the previous rank and `mlx5_1/3` toward the next. The serving templates now pin those rank placements with required node affinity (Argo ignores Deployment `nodeSelector`), request `rdma/hca_shared_devices`, use host networking for the fabric, and bump script-rev to 15. `--reads direct` replaces deprecated `TESSERA_READS`.
+3. The initial rollout found ARX requires `--verbs` or `--ring`. `--verbs mlx5_0` returned CLI usage: Tessera's automatic GID selection filters on `device/net`, which is empty in the pod-visible sysfs. A CLI probe confirmed explicit GID `3` parses; it is RoCE v2 on all four devices on all nodes. The physical ring is sextant → chronometer → octant → astrolabe → sextant, with rails `mlx5_0/2` toward the previous rank and `mlx5_1/3` toward the next. The serving templates pin those rank placements with required node affinity (Argo ignores Deployment `nodeSelector`), request `rdma/hca_shared_devices`, and use host networking. During Recreate, headless DNS briefly returned an old worker endpoint; launch now waits for the four-rank barrier and DNS cache expiry, then requires four unique peer IPs. `--reads direct` replaces deprecated `TESSERA_READS`; script-rev is 16.
 4. New manifest invalidates kernel plans; first load compiles. Qualify health and a bounded request before routing traffic.
