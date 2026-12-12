@@ -182,6 +182,7 @@ data:
     #!/bin/bash
     set -euo pipefail
     rank=${RANK:?RANK required (0-3)}
+    cohort=${TESSERA_COHORT:?shared rollout cohort required}
     # Load-phase files read from the node-local stage (fast, deterministic);
     # expert blobs are symlinks back to /models (gcache ring serves them).
     if [ -s /models-local/ergo-2p5/.stage-complete.json ]; then
@@ -242,9 +243,12 @@ data:
     # alignment. Residual risk: the 10s window also covers POST-EXEC
     # load time, so a mid-load stall on one rank (flaky mounts) can
     # still miss it - the durable fix is node-local weight staging.
-    bar="/kernels/.join/$head_ip"
+    # Scope markers to this shared rollout cohort. Old Pods can remain alive
+    # during RecreateTogether; their same-rank heartbeats must not satisfy a
+    # new cohort's barrier or leave rank 0 holding stale peer sockets.
+    bar="/kernels/.join/${cohort}-${head_ip}"
     mkdir -p "$bar"
-    find /kernels/.join -maxdepth 1 -mindepth 1 -type d ! -name "${head_ip}" -mmin +120 -exec rm -rf {} + 2>/dev/null || true
+    find /kernels/.join -maxdepth 1 -mindepth 1 -type d ! -name "${cohort}-${head_ip}" -mmin +120 -exec rm -rf {} + 2>/dev/null || true
     ( while true; do touch "$bar/rank-$rank"; sleep 2; done ) &
     for i in $(seq 1 900); do
       fresh=0
@@ -319,7 +323,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera, serving.homelab.io/alias: dgx-spark}
-      annotations: {lane.homelab.io/script-rev: "16"}
+      annotations: {lane.homelab.io/script-rev: "17"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -396,6 +400,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
+            - {name: TESSERA_COHORT, value: "17"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -455,7 +460,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "16"}
+      annotations: {lane.homelab.io/script-rev: "17"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -526,6 +531,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
+            - {name: TESSERA_COHORT, value: "17"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -571,7 +577,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "16"}
+      annotations: {lane.homelab.io/script-rev: "17"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -642,6 +648,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
+            - {name: TESSERA_COHORT, value: "17"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -687,7 +694,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "16"}
+      annotations: {lane.homelab.io/script-rev: "17"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -758,6 +765,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
+            - {name: TESSERA_COHORT, value: "17"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
