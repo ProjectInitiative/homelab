@@ -1,9 +1,9 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-# ergo-tessera — Amazon Ergo on the tessera engine, TP=2 smoke lane.
+# ergo-tessera — Amazon Ergo 2p5/EP four-rank serving lane on a pinned RoCE ring.
 # Pull (suspended, receipt-gated), kernel-cache PVC + warm Job (suspended),
-# serving manifests (2 Deployments + 3 Services + launch ConfigMap), and the
+# serving manifests (4 Deployments + rendezvous/API Services + launch ConfigMap), and the
 # ManagedWorkload registration (STANDBY; promote via SSA only).
 # Engine pin: ghcr.io/kindlingai/tessera main-index digest 9477ef80
 # (built 2026-12-04 from 9f07a86c = v0.5.8; ergo arch native).

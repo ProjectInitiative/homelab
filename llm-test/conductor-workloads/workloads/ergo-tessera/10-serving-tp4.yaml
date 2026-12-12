@@ -1,4 +1,4 @@
-# Amazon Ergo tessera TP=4 serving lane — PHASE 1 (TCP sums, no RDMA).
+# Amazon Ergo tessera TP=4 serving lane — PHASE 2b (ARX over the two-rail RoCE ring).
 #
 # Engine: tessera official image ghcr.io/kindlingai/tessera, pinned to the
 # `main`-tag multi-arch index digest (built 2026-12-04 from 9f07a86c, v0.5.8).
@@ -25,9 +25,10 @@
 # each rank a stable DNS name and a stable index. Conductor's state
 # machine supports multiple worker members (StartingWorkers walks them by
 # startOrder), but its placement modes require exactly one worker
-# (WorkerCardinality block) — so this lane sets NO placement mode: the
-# pods land scheduler-free, and the required podAntiAffinity forces the
-# four ranks onto four distinct DGX nodes (the whole ring).
+# (WorkerCardinality block) — so this lane sets NO placement mode: per-rank
+# hostname selectors pin the ranks to the physical cycle sextant ->
+# chronometer -> octant -> astrolabe -> sextant. ARX neighbors must match
+# those direct C7 links; podAntiAffinity also prevents co-location.
 #
 # Rank mechanics (frontend/comm/src/lib.rs): rank N connects to all lower
 # ranks and accepts higher ones, within a HARD-CODED 10s PATIENCE — not
@@ -202,7 +203,7 @@ data:
       sleep 5
     done
     peers=$(/launch/discover-peers.sh)
-    echo "rank $rank: peers=$peers manifest=exlr8-2p5 draft=none sums=arx/verbs-mlx5_0 moe=ep reads=direct"
+    echo "rank $rank: peers=$peers manifest=exlr8-2p5 draft=none sums=arx/ring-2rail-gid3 moe=ep reads=direct"
     if [ "$rank" != "0" ]; then
       # head entry is "ip:29600"; strip the port or /dev/tcp parses
       # "10.42.5.27:29600" as a hostname and the probe never resolves
@@ -272,11 +273,14 @@ data:
     # Speculative drafting stays off for the first 2p5 rollout: adaptive
     # draft variants may each instantiate a runner with its own memory budget,
     # defeating the per-rank planner cap. Re-enable only after profiling.
+    # GID 3 is RoCE v2 on every Spark rail. Keep rank order on the physical
+    # ring (S-C-O-A-S): previous rank uses mlx5_0/2; next uses mlx5_1/3.
+    # Explicit GIDs avoid the pod-visible sysfs auto-discovery failure.
     exec tesserax --model "$model" serve \
       --manifest exlr8-2p5 --served-model-name Amazon-Ergo \
       --host 0.0.0.0 --port 8000 \
       --rank "$rank" --peers "$peers" \
-      --moe ep --sums arx --verbs mlx5_0 --sum-wire fp8 \
+      --moe ep --sums arx --ring mlx5_0:3,mlx5_2:3/mlx5_1:3,mlx5_3:3 --sum-wire fp8 \
       --max-model-len 524288 --slots 6 --kv-dtype fp8 \
       --max-batch-rows 2048 --reuse-prefix \
       --kernel-cache /kernels --reads direct
@@ -299,12 +303,14 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera, serving.homelab.io/alias: dgx-spark}
-      annotations: {lane.homelab.io/script-rev: "14"}
+      annotations: {lane.homelab.io/script-rev: "15"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       terminationGracePeriodSeconds: 120
-      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: sextant}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
       # The tessera image ships NVRTC but no driver: libcuda.so.1 comes from
@@ -386,8 +392,8 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 6
           resources:
-            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
-            limits: {cpu: "6", memory: 112Gi, nvidia.com/gpu: "1"}
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+            limits: {cpu: "6", memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
             - {name: models-local, mountPath: /models-local, readOnly: true}
@@ -426,12 +432,14 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "14"}
+      annotations: {lane.homelab.io/script-rev: "15"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       terminationGracePeriodSeconds: 120
-      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: chronometer}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
       runtimeClassName: nvidia-rdma
@@ -493,8 +501,8 @@ spec:
             # 1800s lets every rank finish its warm load and join.
             - {name: TESSERA_JOIN_PATIENCE, value: "1800"}
           resources:
-            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
-            limits: {cpu: "6", memory: 112Gi, nvidia.com/gpu: "1"}
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+            limits: {cpu: "6", memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
             - {name: models-local, mountPath: /models-local, readOnly: true}
@@ -533,12 +541,14 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "14"}
+      annotations: {lane.homelab.io/script-rev: "15"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       terminationGracePeriodSeconds: 120
-      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: octant}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
       runtimeClassName: nvidia-rdma
@@ -600,8 +610,8 @@ spec:
             # 1800s lets every rank finish its warm load and join.
             - {name: TESSERA_JOIN_PATIENCE, value: "1800"}
           resources:
-            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
-            limits: {cpu: "6", memory: 112Gi, nvidia.com/gpu: "1"}
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+            limits: {cpu: "6", memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
             - {name: models-local, mountPath: /models-local, readOnly: true}
@@ -640,12 +650,14 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "14"}
+      annotations: {lane.homelab.io/script-rev: "15"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       terminationGracePeriodSeconds: 120
-      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: astrolabe}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
       runtimeClassName: nvidia-rdma
@@ -707,8 +719,8 @@ spec:
             # 1800s lets every rank finish its warm load and join.
             - {name: TESSERA_JOIN_PATIENCE, value: "1800"}
           resources:
-            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
-            limits: {cpu: "6", memory: 112Gi, nvidia.com/gpu: "1"}
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+            limits: {cpu: "6", memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
             - {name: models-local, mountPath: /models-local, readOnly: true}
