@@ -202,7 +202,7 @@ data:
       sleep 5
     done
     peers=$(/launch/discover-peers.sh)
-    echo "rank $rank: peers=$peers manifest=exlr8-2p5 draft=auto sums=arx moe=ep reads=direct"
+    echo "rank $rank: peers=$peers manifest=exlr8-2p5 draft=none sums=arx/verbs-mlx5 moe=ep reads=direct"
     if [ "$rank" != "0" ]; then
       # head entry is "ip:29600"; strip the port or /dev/tcp parses
       # "10.42.5.27:29600" as a hostname and the probe never resolves
@@ -277,7 +277,7 @@ data:
       --manifest exlr8-2p5 --served-model-name Amazon-Ergo \
       --host 0.0.0.0 --port 8000 \
       --rank "$rank" --peers "$peers" \
-      --moe ep --sums arx --sum-wire fp8 \
+      --moe ep --sums arx --verbs mlx5 --sum-wire fp8 \
       --max-model-len 524288 --slots 6 --kv-dtype fp8 \
       --max-batch-rows 2048 --reuse-prefix \
       --kernel-cache /kernels
@@ -300,7 +300,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera, serving.homelab.io/alias: dgx-spark}
-      annotations: {lane.homelab.io/script-rev: "12"}
+      annotations: {lane.homelab.io/script-rev: "13"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -427,7 +427,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "12"}
+      annotations: {lane.homelab.io/script-rev: "13"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -534,7 +534,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "12"}
+      annotations: {lane.homelab.io/script-rev: "13"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -641,7 +641,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "12"}
+      annotations: {lane.homelab.io/script-rev: "13"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
