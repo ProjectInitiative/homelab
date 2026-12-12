@@ -1,0 +1,144 @@
+# One-off manual trigger: pull the k2 + k2p5 expert files for the ergo-tessera
+# exlr8-2p5 (EXLR8 2.5 mixed-width) serving config. NOT in the kustomization;
+# the operator applies it by hand.
+#
+#   kubectl apply -f llm-test/conductor-workloads/workloads/ergo-tessera/05c-model-pull-2p5.yaml
+#   kubectl -n llm-test logs -f job/ergo-tessera-2p5-pull-v5
+#
+# WHY 2p5: the upstream recipe (amazon-ergo-exlr8-tessera-4x-spark) uses the
+# exlr8-2p5 manifest — a mixed-width profile with up/down weights at k2/k2p5/k3
+# per layer, shared expert at k4. This is the config Kindling measured at 128K
+# context, 10 slots, 36.5 tok/s code, 92.3 aggregate. The checkpoint revision
+# bea34766 adds the exlr8-manifest-exlr8-2p5.json + k2/k2p5 expert files.
+#
+# Pull: 31 k2 files (~67 GB) + 56 k2p5 files (~183 GB) + the 2p5 manifest =
+# ~250 GB total. ~45 min at the 100 MB/s cap.
+# The k3/k4 files we already have cover the remaining layers.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-tessera-2p5-pull-v5
+  namespace: llm-test
+  labels:
+    app: ergo-tessera-2p5-pull
+    purpose: 2p5-expert-pull
+spec:
+  # Keep the failed attempt's logs and avoid retry storms; .part files resume on rerun.
+  backoffLimit: 0
+  activeDeadlineSeconds: 28800
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      labels:
+        app: ergo-tessera-2p5-pull
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      # CoreDNS intermittently returns EAI_AGAIN here; public IPv4 resolvers
+      # passed repeated in-cluster Hugging Face HTTPS checks.
+      dnsPolicy: None
+      dnsConfig:
+        nameservers: [1.1.1.1, 8.8.8.8]
+        options:
+          - {name: timeout, value: "2"}
+          - {name: attempts, value: "1"}
+      nodeSelector: {kubernetes.io/hostname: chronometer}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: puller
+          image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            # 100 MB/s with 4 concurrent files: resumable without overwhelming the cache filesystem.
+            - {name: RATE, value: "100000000"}
+            - {name: MAX_FILE_WORKERS, value: "4"}
+            - {name: MAX_REPO_WORKERS, value: "1"}
+            - {name: PROGRESS_INTERVAL, value: "30"}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - {name: RECEIPT_PATH, value: /models/.ergo-tessera-2p5-pull-receipt.json}
+            - name: PULL_MODELS
+              value: >-
+                kindlingai/amazon-ergo-exlr8-k2-k3-k4@bea3476608623dd7b089842d7b1eb17557299d22#experts/*.k2.safetensors|experts/*.k2p5.safetensors|manifests/exlr8-manifest-exlr8-2p5.json
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: huggingface
+                  key: HF_TOKEN
+                  optional: true
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              SNAP=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/bea3476608623dd7b089842d7b1eb17557299d22
+              OLD_SNAP=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/b80b78b09a996972c7fe2a2900161cc4e1a27d84
+              marker=/models/.ergo-tessera-2p5-complete.json
+              rm -f "$marker"
+              test -s /models/.ergo-tessera-k3-complete.json || { echo "k3 receipt missing" >&2; exit 1; }
+              # Symlink the existing k3/k4/dense/etc files into the new snapshot
+              if [ -d "$OLD_SNAP" ] && [ ! -e "$SNAP/config.json" ]; then
+                mkdir -p "$SNAP"
+                for f in "$OLD_SNAP"/*; do
+                  [ -e "$f" ] && ln -sf "$f" "$SNAP/$(basename $f)" 2>/dev/null || true
+                done
+                echo "[setup] symlinked existing snapshot files"
+              fi
+              # Progress watchdog: .part mtimes on JuiceFS can predate this Job
+              # by hours, so compare aggregate bytes from a fresh baseline rather
+              # than treating old mtimes on resumable files as a stall.
+              # Hugging Face DNS/network failures are transient in this cluster;
+              # the puller preserves .part files, so retry the whole idempotent
+              # operation instead of burning a Job backoff attempt.
+              (
+                for attempt in $(seq 1 12); do
+                  echo "[retry] pull attempt ${attempt}/12"
+                  if python3 /opt/puller/puller.py; then exit 0; else status=$?; fi
+                  [ "$attempt" -lt 12 ] || exit "$status"
+                  delay=$((attempt * 15))
+                  [ "$delay" -le 180 ] || delay=180
+                  echo "[retry] pull failed; resuming partial files in ${delay}s" >&2
+                  sleep "$delay"
+                done
+              ) &
+              puller_pid=$!
+              last_bytes=-1
+              last_progress=$(date +%s)
+              while kill -0 "$puller_pid" 2>/dev/null; do
+                sleep 60
+                current_bytes=$(find -L "$SNAP/experts" -maxdepth 1 -type f -name '*.part' -printf '%s\\n' 2>/dev/null | awk '{s += $1} END {printf "%.0f", s}')
+                current_bytes=${current_bytes:-0}
+                now=$(date +%s)
+                if [ "$current_bytes" != "$last_bytes" ]; then
+                  last_bytes=$current_bytes
+                  last_progress=$now
+                  echo "[watchdog] resumable partial bytes=${current_bytes}"
+                elif [ $((now - last_progress)) -gt 900 ]; then
+                  echo "[watchdog] no partial-byte progress for 900s; killing puller" >&2
+                  kill -9 "$puller_pid" 2>/dev/null || true
+                  wait "$puller_pid" 2>/dev/null || true
+                  break
+                fi
+              done
+              wait "$puller_pid" || { echo "puller exited nonzero" >&2; exit 1; }
+              # Gate checks
+              k2_count=$(ls "$SNAP/experts/"*.k2.safetensors 2>/dev/null | wc -l)
+              k2p5_count=$(ls "$SNAP/experts/"*.k2p5.safetensors 2>/dev/null | wc -l)
+              manifest_ok=$(test -s "$SNAP/manifests/exlr8-manifest-exlr8-2p5.json" && echo 1 || echo 0)
+              echo "gate: k2=$k2_count/31 k2p5=$k2p5_count/56 manifest=$manifest_ok"
+              if [ "$k2_count" -ge 31 ] && [ "$k2p5_count" -ge 56 ] && [ "$manifest_ok" = "1" ]; then
+                echo '{"2p5_pull": true, "node": "'$(hostname)'", "date": "'$(date -u +%FT%TZ)'"}' > "$marker"
+                echo "2p5 pull complete"
+              else
+                echo "GATE FAIL" >&2
+                exit 1
+              fi
+          resources:
+            requests: {cpu: 2, memory: 2Gi}
+            limits: {cpu: 8, memory: 8Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}

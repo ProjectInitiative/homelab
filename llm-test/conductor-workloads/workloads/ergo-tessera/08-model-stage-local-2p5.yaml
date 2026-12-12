@@ -1,0 +1,251 @@
+# Node-local staging of the ergo exlr8-2p5 load-phase files (one Job per DGX node).
+#
+# WHY: tessera's join sequence is load-then-bind-then-join with a
+# HARD-CODED 10s window for every rank to bind. Loads over juicefs
+# finish minutes apart after node bounces (cold/varied cache states),
+# so the first rank to finish waits 10s and dies (observed 2026-12-05
+# repeatedly). Staging the load-phase files (dense ~32 GB, vocab,
+# manifests, expert indices) on each node's local NVMe makes loads
+# fast and deterministic. The EXPERT BLOBS are NOT copied - they are
+# SYMLINKS back into /models, so the gcache ring keeps serving them
+# distributed (one copy per DEC-0050) and LRU-evicted at serve time.
+#
+# Usage (manual, one-shot - NOT in kustomization.yaml):
+#   kubectl apply -f 08-model-stage-local-2p5.yaml
+#   kubectl -n llm-test get jobs -w   # wait for 4 x Complete
+#
+# Each Job needs ~45 GB free on the node's root disk (non-expert files copied, however large; >1G expert blobs symlinked). Idempotent: a
+# completed stage short-circuits via the .stage-complete.json receipt.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-stage2p5-sextant
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: models-local}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: models-local}
+    spec:
+      nodeName: sextant
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: stage
+          # tessera image is already cached on every DGX node (no pull).
+          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SRC=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/bea3476608623dd7b089842d7b1eb17557299d22
+              BASE=/models-local/ergo-k3
+              DST=/models-local/ergo-2p5
+              test -s /models/.ergo-tessera-2p5-complete.json || { echo "FATAL: 2p5 weights receipt missing" >&2; exit 1; }
+              test -s "$BASE/.stage-complete.json" || { echo "FATAL: base local stage missing" >&2; exit 1; }
+              test -s "$SRC/manifests/exlr8-manifest-exlr8-2p5.json" || { echo "FATAL: 2p5 manifest missing" >&2; exit 1; }
+              if [ -s "$DST/.stage-complete.json" ]; then echo "stage already complete: $DST"; exit 0; fi
+              rm -rf "$DST"
+              mkdir -p "$DST"
+              # Reuse the already-local dense/tokenizer/index files with hardlinks;
+              # this avoids a second ~40 GB copy on each node's NVMe.
+              cp -al "$BASE/." "$DST/"
+              rm -f "$DST/.stage-complete.json"
+              mkdir -p "$DST/manifests" "$DST/experts"
+              cp "$SRC/manifests/exlr8-manifest-exlr8-2p5.json" "$DST/manifests/"
+              # Every expert blob remains a symlink into the shared model-cache
+              # PVC; the 2p5 snapshot's experts directory may itself be shared.
+              for f in "$SRC"/experts/*.safetensors; do
+                [ -e "$f" ] || continue
+                ln -sfn "$f" "$DST/experts/$(basename "$f")"
+              done
+              echo '{"staged": true, "profile": "exlr8-2p5", "node": "'"$(hostname)"'", "date": "'"$(date -u +%FT%TZ)"'"}' > "$DST/.stage-complete.json"
+              echo "stage complete: $DST"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "8", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-stage2p5-chronometer
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: models-local}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: models-local}
+    spec:
+      nodeName: chronometer
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: stage
+          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SRC=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/bea3476608623dd7b089842d7b1eb17557299d22
+              BASE=/models-local/ergo-k3
+              DST=/models-local/ergo-2p5
+              test -s /models/.ergo-tessera-2p5-complete.json || { echo "FATAL: 2p5 weights receipt missing" >&2; exit 1; }
+              test -s "$BASE/.stage-complete.json" || { echo "FATAL: base local stage missing" >&2; exit 1; }
+              test -s "$SRC/manifests/exlr8-manifest-exlr8-2p5.json" || { echo "FATAL: 2p5 manifest missing" >&2; exit 1; }
+              if [ -s "$DST/.stage-complete.json" ]; then echo "stage already complete: $DST"; exit 0; fi
+              rm -rf "$DST"
+              mkdir -p "$DST"
+              # Reuse the already-local dense/tokenizer/index files with hardlinks;
+              # this avoids a second ~40 GB copy on each node's NVMe.
+              cp -al "$BASE/." "$DST/"
+              rm -f "$DST/.stage-complete.json"
+              mkdir -p "$DST/manifests" "$DST/experts"
+              cp "$SRC/manifests/exlr8-manifest-exlr8-2p5.json" "$DST/manifests/"
+              # Every expert blob remains a symlink into the shared model-cache
+              # PVC; the 2p5 snapshot's experts directory may itself be shared.
+              for f in "$SRC"/experts/*.safetensors; do
+                [ -e "$f" ] || continue
+                ln -sfn "$f" "$DST/experts/$(basename "$f")"
+              done
+              echo '{"staged": true, "profile": "exlr8-2p5", "node": "'"$(hostname)"'", "date": "'"$(date -u +%FT%TZ)"'"}' > "$DST/.stage-complete.json"
+              echo "stage complete: $DST"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "8", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-stage2p5-astrolabe
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: models-local}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: models-local}
+    spec:
+      nodeName: astrolabe
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: stage
+          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SRC=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/bea3476608623dd7b089842d7b1eb17557299d22
+              BASE=/models-local/ergo-k3
+              DST=/models-local/ergo-2p5
+              test -s /models/.ergo-tessera-2p5-complete.json || { echo "FATAL: 2p5 weights receipt missing" >&2; exit 1; }
+              test -s "$BASE/.stage-complete.json" || { echo "FATAL: base local stage missing" >&2; exit 1; }
+              test -s "$SRC/manifests/exlr8-manifest-exlr8-2p5.json" || { echo "FATAL: 2p5 manifest missing" >&2; exit 1; }
+              if [ -s "$DST/.stage-complete.json" ]; then echo "stage already complete: $DST"; exit 0; fi
+              rm -rf "$DST"
+              mkdir -p "$DST"
+              # Reuse the already-local dense/tokenizer/index files with hardlinks;
+              # this avoids a second ~40 GB copy on each node's NVMe.
+              cp -al "$BASE/." "$DST/"
+              rm -f "$DST/.stage-complete.json"
+              mkdir -p "$DST/manifests" "$DST/experts"
+              cp "$SRC/manifests/exlr8-manifest-exlr8-2p5.json" "$DST/manifests/"
+              # Every expert blob remains a symlink into the shared model-cache
+              # PVC; the 2p5 snapshot's experts directory may itself be shared.
+              for f in "$SRC"/experts/*.safetensors; do
+                [ -e "$f" ] || continue
+                ln -sfn "$f" "$DST/experts/$(basename "$f")"
+              done
+              echo '{"staged": true, "profile": "exlr8-2p5", "node": "'"$(hostname)"'", "date": "'"$(date -u +%FT%TZ)"'"}' > "$DST/.stage-complete.json"
+              echo "stage complete: $DST"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "8", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-stage2p5-octant
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: models-local}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: models-local}
+    spec:
+      nodeName: octant
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: stage
+          image: ghcr.io/kindlingai/tessera@sha256:0e7bacb5d569a891c382fcf8a5dcc2e5061ce86c250eadbd5ebaf99f40716044
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SRC=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/bea3476608623dd7b089842d7b1eb17557299d22
+              BASE=/models-local/ergo-k3
+              DST=/models-local/ergo-2p5
+              test -s /models/.ergo-tessera-2p5-complete.json || { echo "FATAL: 2p5 weights receipt missing" >&2; exit 1; }
+              test -s "$BASE/.stage-complete.json" || { echo "FATAL: base local stage missing" >&2; exit 1; }
+              test -s "$SRC/manifests/exlr8-manifest-exlr8-2p5.json" || { echo "FATAL: 2p5 manifest missing" >&2; exit 1; }
+              if [ -s "$DST/.stage-complete.json" ]; then echo "stage already complete: $DST"; exit 0; fi
+              rm -rf "$DST"
+              mkdir -p "$DST"
+              # Reuse the already-local dense/tokenizer/index files with hardlinks;
+              # this avoids a second ~40 GB copy on each node's NVMe.
+              cp -al "$BASE/." "$DST/"
+              rm -f "$DST/.stage-complete.json"
+              mkdir -p "$DST/manifests" "$DST/experts"
+              cp "$SRC/manifests/exlr8-manifest-exlr8-2p5.json" "$DST/manifests/"
+              # Every expert blob remains a symlink into the shared model-cache
+              # PVC; the 2p5 snapshot's experts directory may itself be shared.
+              for f in "$SRC"/experts/*.safetensors; do
+                [ -e "$f" ] || continue
+                ln -sfn "$f" "$DST/experts/$(basename "$f")"
+              done
+              echo '{"staged": true, "profile": "exlr8-2p5", "node": "'"$(hostname)"'", "date": "'"$(date -u +%FT%TZ)"'"}' > "$DST/.stage-complete.json"
+              echo "stage complete: $DST"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "8", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
