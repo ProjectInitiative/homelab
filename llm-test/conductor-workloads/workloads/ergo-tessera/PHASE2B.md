@@ -1,8 +1,8 @@
 # ergo-tessera — Phase 2b: upstream recipe config (exlr8-2p5, EP over RoCE, 512K/6 slots)
 
-**Status: 2p5 pull complete; all four local stages complete; serving change pending PR sync.**
-The live lane is still k3/TP=4/32K×2. This PR moves it to the `exlr8-2p5` mixed-width manifest (2.5-bit),
-`moe ep` (expert-parallel over the C7 fabric), `sums arx --verbs mlx5_0 --sum-wire fp8` (RDMA collectives),
+**Status: 2p5 pull and all four local stages complete; serving remains unhealthy. Root cause isolated; the explicit two-rail RoCE ring fix is prepared and awaits sync.**
+The live lane is still k3/TP=4/32K×2. This change moves it to the `exlr8-2p5` mixed-width manifest (2.5-bit),
+`moe ep` (expert-parallel over the C7 fabric), `sums arx --ring mlx5_0:3,mlx5_2:3/mlx5_1:3,mlx5_3:3 --sum-wire fp8` (two-rail RDMA collectives),
 `--max-model-len 524288 --slots 6` with the dynamic KV pool. The engine budget is capped at
 108 GiB with a 112 GiB Kubernetes memory limit per rank; CPU is capped at 6. Speculative
 drafting is deferred because adaptive draft runners may each instantiate their own memory
@@ -48,5 +48,5 @@ The k2/k2p5 experts are served by the shared model-cache ring.
 
 1. 2p5 pull completed with gates k2=31/31, k2p5=56/56, manifest present; cache PVC expanded to 4Ti after quota exhaustion.
 2. Four `ergo-2p5` node-local stage Jobs completed.
-3. The initial rollout found ARX requires an explicit verbs device. Upstream specifies `mlx5_0`; use `--reads direct` instead of deprecated `TESSERA_READS`, and bump script-rev to 14 for coordinated restart.
+3. The initial rollout found ARX requires `--verbs` or `--ring`. `--verbs mlx5_0` returned CLI usage: Tessera's automatic GID selection filters on `device/net`, which is empty in the pod-visible sysfs. A CLI probe confirmed explicit GID `3` parses; it is RoCE v2 on all four devices on all nodes. The physical ring is sextant → chronometer → octant → astrolabe → sextant, with rails `mlx5_0/2` toward the previous rank and `mlx5_1/3` toward the next. The serving templates now pin those rank placements, request `rdma/hca_shared_devices`, use host networking for the fabric, and bump script-rev to 15. `--reads direct` replaces deprecated `TESSERA_READS`.
 4. New manifest invalidates kernel plans; first load compiles. Qualify health and a bounded request before routing traffic.
