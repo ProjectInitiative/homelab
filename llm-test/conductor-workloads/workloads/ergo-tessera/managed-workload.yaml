@@ -11,10 +11,9 @@
 # starts workers by startOrder before the head (verified in
 # scheduler/pkg/controller/workload.go, 2026-12-04), but its placement
 # modes (bestRoute/adjacent) require exactly one worker member
-# (WorkerCardinality block) — so this lane omits placement entirely and
-# relies on the per-lane podAntiAffinity (10-serving-tp4.yaml) to force
-# the four ranks onto four distinct DGX nodes. Free placement is correct
-# for a full-ring lane: there is no placement choice to optimize.
+# (WorkerCardinality block) — so this lane omits Conductor placement.
+# Required per-rank nodeAffinity in 10-serving-tp4.yaml maps each role to the
+# physical ring order; lane-wide podAntiAffinity remains a safety check.
 #
 # The weight-streaming pager pins ~127 GiB/rank of page-locked expert
 # memory at TP=4 (2026-12-04 finding) — tight on a 128 GB box; if the
@@ -35,8 +34,8 @@ spec:
     deploymentSet:
       recoveryPolicy: RecreateTogether
       startupGracePeriod: 120m
-      # NOTE: no placement block — see header. Free placement + lane-wide
-      # anti-affinity puts one rank per DGX node.
+      # NOTE: no placement block — see header. Required per-rank nodeAffinity
+      # in the Deployment templates pins physical ring order.
       members:
         # Conductor starts workers (startOrder order) before the head.
         # Each rank reaches readyGate (ContainersRunning) while its

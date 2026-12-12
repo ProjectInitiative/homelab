@@ -25,8 +25,9 @@
 # each rank a stable DNS name and a stable index. Conductor's state
 # machine supports multiple worker members (StartingWorkers walks them by
 # startOrder), but its placement modes require exactly one worker
-# (WorkerCardinality block) — so this lane sets NO placement mode: per-rank
-# hostname selectors pin the ranks to the physical cycle sextant ->
+# (WorkerCardinality block) — so this lane sets NO Conductor placement mode.
+# Argo ignores Deployment nodeSelector for Conductor-owned placement, so
+# required nodeAffinity pins ranks to the physical cycle sextant ->
 # chronometer -> octant -> astrolabe -> sextant. ARX neighbors must match
 # those direct C7 links; podAntiAffinity also prevents co-location.
 #
@@ -310,7 +311,7 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       terminationGracePeriodSeconds: 120
-      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: sextant}
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
       # The tessera image ships NVRTC but no driver: libcuda.so.1 comes from
@@ -318,6 +319,13 @@ spec:
       # fallback = plan OverBudget — the 2026-12-04 cutover crash).
       runtimeClassName: nvidia-rdma
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: [sextant]
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector:
@@ -439,11 +447,18 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       terminationGracePeriodSeconds: 120
-      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: chronometer}
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
       runtimeClassName: nvidia-rdma
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: [chronometer]
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector:
@@ -548,11 +563,18 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       terminationGracePeriodSeconds: 120
-      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: octant}
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
       runtimeClassName: nvidia-rdma
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: [octant]
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector:
@@ -657,11 +679,18 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       terminationGracePeriodSeconds: 120
-      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: astrolabe}
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
       tolerations:
         - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
       runtimeClassName: nvidia-rdma
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: [astrolabe]
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector:
