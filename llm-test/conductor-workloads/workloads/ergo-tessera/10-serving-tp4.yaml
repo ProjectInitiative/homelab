@@ -315,7 +315,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera, serving.homelab.io/alias: dgx-spark}
-      annotations: {lane.homelab.io/script-rev: "18"}
+      annotations: {lane.homelab.io/script-rev: "19"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -373,6 +373,9 @@ spec:
         - name: tesserax
           image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
           imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add: [IPC_LOCK]
           command: ["/bin/bash", "-ec"]
           args: ["/launch/launch-rank.sh"]
           ports:
@@ -392,7 +395,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
-            - {name: TESSERA_COHORT, value: "18"}
+            - {name: TESSERA_COHORT, value: "19"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -452,7 +455,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "18"}
+      annotations: {lane.homelab.io/script-rev: "19"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -505,6 +508,9 @@ spec:
         - name: tesserax
           image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
           imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add: [IPC_LOCK]
           command: ["/bin/bash", "-ec"]
           args: ["/launch/launch-rank.sh"]
           ports:
@@ -523,7 +529,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
-            - {name: TESSERA_COHORT, value: "18"}
+            - {name: TESSERA_COHORT, value: "19"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -569,7 +575,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "18"}
+      annotations: {lane.homelab.io/script-rev: "19"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -622,6 +628,9 @@ spec:
         - name: tesserax
           image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
           imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add: [IPC_LOCK]
           command: ["/bin/bash", "-ec"]
           args: ["/launch/launch-rank.sh"]
           ports:
@@ -640,7 +649,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
-            - {name: TESSERA_COHORT, value: "18"}
+            - {name: TESSERA_COHORT, value: "19"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -686,7 +695,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "18"}
+      annotations: {lane.homelab.io/script-rev: "19"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -739,6 +748,9 @@ spec:
         - name: tesserax
           image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
           imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add: [IPC_LOCK]
           command: ["/bin/bash", "-ec"]
           args: ["/launch/launch-rank.sh"]
           ports:
@@ -757,7 +769,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
-            - {name: TESSERA_COHORT, value: "18"}
+            - {name: TESSERA_COHORT, value: "19"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
