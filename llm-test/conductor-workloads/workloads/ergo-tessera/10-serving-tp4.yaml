@@ -213,19 +213,9 @@ data:
       [ "$i" = "120" ] && { echo "rank $rank: mounts never became usable (EIO)" >&2; exit 1; }
       sleep 5
     done
-    if [ "$rank" != "0" ]; then
-      # Rank 0 is pinned to sextant, so its hostNetwork IP is stable across
-      # pod replacement; resolve only this address before the join barrier.
-      head_ip=''
-      for attempt in $(seq 1 60); do
-        head_ip=$(getent ahostsv4 "ergo-tessera-head-rendezvous.$POD_NS.svc.cluster.local" 2>/dev/null | awk 'NR==1{print $1; exit}') || true
-        [ -n "$head_ip" ] && break
-        sleep 10
-      done
-      [ -n "$head_ip" ] || { echo "rank 0 service never resolved" >&2; exit 1; }
-    else
-      head_ip=$POD_IP
-    fi
+    # Rank-control TCP uses the CNI Pod-IP mesh. The hostNetwork addresses
+    # timed out on non-adjacent rank connections; RDMA data still uses the
+    # requested HCAs and explicit GID 3 ring.
     # JOIN BARRIER on the shared kernel PVC. Tessera's initial join gives
     # rank 0 only 10s (PATIENCE) to accept every peer, and rank N>=1 must
     # connect to ALL lower ranks within the same deadline - so all four
@@ -246,9 +236,9 @@ data:
     # Scope markers to this shared rollout cohort. Old Pods can remain alive
     # during RecreateTogether; their same-rank heartbeats must not satisfy a
     # new cohort's barrier or leave rank 0 holding stale peer sockets.
-    bar="/kernels/.join/${cohort}-${head_ip}"
+    bar="/kernels/.join/${cohort}"
     mkdir -p "$bar"
-    find /kernels/.join -maxdepth 1 -mindepth 1 -type d ! -name "${cohort}-${head_ip}" -mmin +120 -exec rm -rf {} + 2>/dev/null || true
+    find /kernels/.join -maxdepth 1 -mindepth 1 -type d ! -name "${cohort}" -mmin +120 -exec rm -rf {} + 2>/dev/null || true
     ( while true; do touch "$bar/rank-$rank"; sleep 2; done ) &
     for i in $(seq 1 900); do
       fresh=0
@@ -267,6 +257,8 @@ data:
     peers=$(/launch/discover-peers.sh)
     echo "rank $rank: peers=$peers manifest=exlr8-2p5 draft=none sums=arx/ring-2rail-gid3 moe=ep reads=direct"
     if [ "$rank" != "0" ]; then
+      head_ip=${peers%%,*}
+      head_ip=${head_ip%%:*}
       # Probe the head's HTTP port (8000), NOT the meet port (29600):
       # tessera's join expects EVERY connection on 29600 to send the
       # 4-byte rank handshake, so a connect-and-close probe POISONS rank
@@ -323,12 +315,12 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera, serving.homelab.io/alias: dgx-spark}
-      annotations: {lane.homelab.io/script-rev: "17"}
+      annotations: {lane.homelab.io/script-rev: "18"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
-      hostNetwork: true
-      dnsPolicy: ClusterFirstWithHostNet
+      hostNetwork: false
+      dnsPolicy: ClusterFirst
       terminationGracePeriodSeconds: 120
       nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
       tolerations:
@@ -400,7 +392,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
-            - {name: TESSERA_COHORT, value: "17"}
+            - {name: TESSERA_COHORT, value: "18"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -460,12 +452,12 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "17"}
+      annotations: {lane.homelab.io/script-rev: "18"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
-      hostNetwork: true
-      dnsPolicy: ClusterFirstWithHostNet
+      hostNetwork: false
+      dnsPolicy: ClusterFirst
       terminationGracePeriodSeconds: 120
       nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
       tolerations:
@@ -531,7 +523,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
-            - {name: TESSERA_COHORT, value: "17"}
+            - {name: TESSERA_COHORT, value: "18"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -577,12 +569,12 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "17"}
+      annotations: {lane.homelab.io/script-rev: "18"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
-      hostNetwork: true
-      dnsPolicy: ClusterFirstWithHostNet
+      hostNetwork: false
+      dnsPolicy: ClusterFirst
       terminationGracePeriodSeconds: 120
       nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
       tolerations:
@@ -648,7 +640,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
-            - {name: TESSERA_COHORT, value: "17"}
+            - {name: TESSERA_COHORT, value: "18"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -694,12 +686,12 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "17"}
+      annotations: {lane.homelab.io/script-rev: "18"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
-      hostNetwork: true
-      dnsPolicy: ClusterFirstWithHostNet
+      hostNetwork: false
+      dnsPolicy: ClusterFirst
       terminationGracePeriodSeconds: 120
       nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
       tolerations:
@@ -765,7 +757,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
-            - {name: TESSERA_COHORT, value: "17"}
+            - {name: TESSERA_COHORT, value: "18"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
