@@ -185,14 +185,14 @@ data:
     cohort=${TESSERA_COHORT:?shared rollout cohort required}
     # Load-phase files read from the node-local stage (fast, deterministic);
     # expert blobs are symlinks back to /models (gcache ring serves them).
-    if [ -s /models-local/ergo-2p5/.stage-complete.json ]; then
-      model=/models-local/ergo-2p5
-      echo "rank $rank: using node-local stage /models-local/ergo-2p5"
+    if [ -s /models-local/ergo-2p5-a721/.stage-complete.json ]; then
+      model=/models-local/ergo-2p5-a721
+      echo "rank $rank: using node-local stage /models-local/ergo-2p5-a721"
     else
-      model=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/bea3476608623dd7b089842d7b1eb17557299d22
+      model=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/a721509ad2bd0180d6727d3f7552eb4549ddaa24
       echo "rank $rank: node-local stage missing, falling back to juicefs (SLOW, join-window risk)" >&2
     fi
-    test -s /models/.ergo-tessera-2p5-complete.json || { echo "2p5 pull receipt missing" >&2; exit 1; }
+    test -s /models/.ergo-tessera-a721-complete.json || { echo "a721 pull receipt missing" >&2; exit 1; }
     test -s "$model/config.json" || { echo "model snapshot incomplete" >&2; exit 1; }
     # MOUNT CANARY: after a node reboot the FUSE mounts can be half-dead
     # (kubelet recorded them as published, but the FUSE conn underneath
@@ -292,9 +292,10 @@ data:
       --manifest exlr8-2p5 --served-model-name Amazon-Ergo \
       --host 0.0.0.0 --port 8000 \
       --rank "$rank" --peers "$peers" \
+      --weight-dtype mxfp8 --head-dtype mxfp8 --dtype :operand=bf16 \
       --moe ep --sums arx --ring mlx5_0:3,mlx5_2:3/mlx5_1:3,mlx5_3:3 --sum-wire fp8 \
-      --max-model-len 524288 --slots 6 --kv-dtype nvfp4 \
-      --max-batch-rows 1024 --reuse-prefix \
+      --max-model-len 524288 --slots 6 --kv-dtype fp8 \
+      --max-batch-rows 1024 --reuse-prefix --sampling-defaults model \
       --kernel-cache /kernels --reads direct
 ---
 apiVersion: apps/v1
@@ -315,7 +316,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-head, lane: ergo-tessera, serving.homelab.io/alias: dgx-spark}
-      annotations: {lane.homelab.io/script-rev: "25"}
+      annotations: {lane.homelab.io/script-rev: "26"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -395,7 +396,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
-            - {name: TESSERA_COHORT, value: "25"}
+            - {name: TESSERA_COHORT, value: "26"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -455,7 +456,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-a, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "25"}
+      annotations: {lane.homelab.io/script-rev: "26"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -529,7 +530,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
-            - {name: TESSERA_COHORT, value: "25"}
+            - {name: TESSERA_COHORT, value: "26"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -575,7 +576,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-b, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "25"}
+      annotations: {lane.homelab.io/script-rev: "26"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -649,7 +650,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
-            - {name: TESSERA_COHORT, value: "25"}
+            - {name: TESSERA_COHORT, value: "26"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
@@ -695,7 +696,7 @@ spec:
   template:
     metadata:
       labels: {app: ergo-tessera-worker-c, lane: ergo-tessera}
-      annotations: {lane.homelab.io/script-rev: "25"}
+      annotations: {lane.homelab.io/script-rev: "26"}
     spec:
       priorityClassName: llm-serving-critical
       automountServiceAccountToken: false
@@ -769,7 +770,7 @@ spec:
             # 108 GiB, leaving ~16 GiB outside the container hard limit for OS,
             # JuiceFS, and memguard's 1 GiB floor.
             - {name: TESSERA_MEMORY, value: "108G"}
-            - {name: TESSERA_COHORT, value: "25"}
+            - {name: TESSERA_COHORT, value: "26"}
             # Join patience: engine const is 10s (bare-metal assumption);
             # network-storage loads finish minutes apart across ranks.
             # 1800s lets every rank finish its warm load and join.
