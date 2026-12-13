@@ -9,20 +9,18 @@ metadata:
 data:
   config.yaml: |
     model_list:
-      # Keep the public alias stable while Kubernetes follows the dynamically
-      # placed active GLM head through its ClusterIP Service.
+      # Keep the public alias stable while Kubernetes follows the active
+      # Tessera head through its ClusterIP Service.
       - model_name: dgx-spark
         litellm_params:
-          # 2026-12-11: the resident lane is now ergo-tessera (Amazon Ergo,
-          # 1.1T MoE on 4x DGX Sparks, k3/TP=4). The backend serves model id
-          # "Amazon-Ergo" with a 32,768-token window (32k slots, kv fp8).
+          # Amazon-Ergo 2.5-bit weights, TP=4, 512K context, NVFP4 KV.
           model: openai/Amazon-Ergo
           api_base: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1
           api_key: sk-local
         model_info:
-          max_input_tokens: 28672
-          max_output_tokens: 4096
-          max_tokens: 32768
+          max_input_tokens: 512000
+          max_output_tokens: 32768
+          max_tokens: 512000
       - model_name: qwen3.8-flash-next-halogen
         litellm_params:
           model: openai/qwen3.8-flash-next-halogen
@@ -1385,14 +1383,14 @@ data:
     model_list:
       - model_name: dgx-spark
         litellm_params:
-          # 2026-12-11: resident lane is ergo-tessera (Amazon-Ergo, 32k window)
+          # Amazon-Ergo 2.5-bit weights, TP=4, 512K context, NVFP4 KV.
           model: openai/Amazon-Ergo
           api_base: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1
           api_key: sk-local
         model_info:
-          max_input_tokens: 28672
-          max_output_tokens: 4096
-          max_tokens: 32768
+          max_input_tokens: 512000
+          max_output_tokens: 32768
+          max_tokens: 512000
       - model_name: qwen3.8-flash-next-halogen
         litellm_params:
           model: openai/qwen3.8-flash-next-halogen
