@@ -1,0 +1,125 @@
+# One-off manual trigger: pull the official a721509 dense weights additively
+# for ergo-tessera exlr8-2p5. NOT in kustomization.yaml; applied by hand.
+#
+#   kubectl apply -f llm-test/conductor-workloads/workloads/ergo-tessera/05d-model-pull-a721.yaml
+#   kubectl -n llm-test logs -f job/ergo-tessera-a721-pull-v1
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-tessera-a721-pull-v1
+  namespace: llm-test
+  labels:
+    app: ergo-tessera-a721-pull
+    purpose: a721-dense-pull
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 14400
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      labels:
+        app: ergo-tessera-a721-pull
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      dnsPolicy: None
+      dnsConfig:
+        nameservers: [1.1.1.1, 8.8.8.8]
+        options:
+          - {name: timeout, value: "2"}
+          - {name: attempts, value: "1"}
+      nodeSelector: {kubernetes.io/hostname: chronometer}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: puller
+          image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            # Low-concurrency pull to avoid pressuring shared JuiceFS mount pods.
+            - {name: RATE, value: "80000000"}
+            - {name: MAX_FILE_WORKERS, value: "2"}
+            - {name: MAX_REPO_WORKERS, value: "1"}
+            - {name: PROGRESS_INTERVAL, value: "30"}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - {name: RECEIPT_PATH, value: /models/.ergo-tessera-a721-pull-receipt.json}
+            - name: PULL_MODELS
+              value: >-
+                kindlingai/amazon-ergo-exlr8-k2-k3-k4@a721509ad2bd0180d6727d3f7552eb4549ddaa24#dense/*
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: huggingface
+                  key: HF_TOKEN
+                  optional: true
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              SNAP=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/a721509ad2bd0180d6727d3f7552eb4549ddaa24
+              OLD_SNAP=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/bea3476608623dd7b089842d7b1eb17557299d22
+              marker=/models/.ergo-tessera-a721-complete.json
+              rm -f "$marker"
+              test -s /models/.ergo-tessera-2p5-complete.json || { echo "2p5 receipt missing" >&2; exit 1; }
+              test -d "$OLD_SNAP" || { echo "OLD_SNAP missing: $OLD_SNAP" >&2; exit 1; }
+              mkdir -p "$SNAP"
+              for f in "$OLD_SNAP"/*; do
+                [ -e "$f" ] || continue
+                base=$(basename "$f")
+                [ "$base" = dense ] && continue
+                ln -sfn "$f" "$SNAP/$base"
+              done
+              mkdir -p "$SNAP/dense"
+              echo "[setup] symlinked unchanged top-level dirs/files from bea347; pulling dense/*"
+              (
+                for attempt in $(seq 1 12); do
+                  echo "[retry] pull attempt ${attempt}/12"
+                  if python3 /opt/puller/puller.py; then exit 0; else status=$?; fi
+                  [ "$attempt" -lt 12 ] || exit "$status"
+                  delay=$((attempt * 15))
+                  [ "$delay" -le 180 ] || delay=180
+                  echo "[retry] pull failed; resuming partial files in ${delay}s" >&2
+                  sleep "$delay"
+                done
+              ) &
+              puller_pid=$!
+              last_bytes=-1
+              last_progress=$(date +%s)
+              while kill -0 "$puller_pid" 2>/dev/null; do
+                sleep 30
+                current_bytes=$(find "$SNAP/dense" -maxdepth 1 -type f -printf '%s\n' 2>/dev/null | awk '{s += $1} END {printf "%.0f", s}')
+                current_bytes=${current_bytes:-0}
+                now=$(date +%s)
+                if [ "$current_bytes" != "$last_bytes" ]; then
+                  last_bytes=$current_bytes
+                  last_progress=$now
+                  echo "[watchdog] dense bytes=${current_bytes}"
+                elif [ $((now - last_progress)) -gt 600 ]; then
+                  echo "[watchdog] no byte progress for 600s; killing puller" >&2
+                  kill -9 "$puller_pid" 2>/dev/null || true
+                  wait "$puller_pid" 2>/dev/null || true
+                  break
+                fi
+              done
+              wait "$puller_pid" || { echo "puller exited nonzero" >&2; exit 1; }
+              dense_count=$(ls "$SNAP/dense/"*.safetensors 2>/dev/null | wc -l)
+              dense_bytes=$(find "$SNAP/dense" -maxdepth 1 -type f -name '*.safetensors' -printf '%s\n' | awk '{s += $1} END {printf "%.0f", s}')
+              dense0_bytes=$(stat -c %s "$SNAP/dense/exlr8-dense-000.safetensors" 2>/dev/null || echo 0)
+              echo "gate: dense_count=$dense_count/65 dense_bytes=$dense_bytes/24212083664 dense0_bytes=$dense0_bytes/709565952"
+              if [ "$dense_count" -eq 65 ] && [ "$dense_bytes" = "24212083664" ] && [ "$dense0_bytes" = "709565952" ]; then
+                echo '{"a721_pull": true, "node": "'$(hostname)'", "date": "'$(date -u +%FT%TZ)'"}' > "$marker"
+                echo "a721 dense pull complete"
+              else
+                echo "GATE FAIL" >&2
+                exit 1
+              fi
+          resources:
+            requests: {cpu: 2, memory: 2Gi}
+            limits: {cpu: 4, memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}

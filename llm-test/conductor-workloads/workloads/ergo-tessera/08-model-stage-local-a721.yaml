@@ -1,0 +1,247 @@
+# Node-local staging of the official a721509 ergo exlr8-2p5 load-phase files
+# (one Job per DGX node) into /models-local/ergo-2p5-a721.
+#
+# Additive: preserves /models-local/ergo-2p5 and /models-local/ergo-k3.
+# Usage (manual, one-shot - NOT in kustomization.yaml):
+#   kubectl apply -f llm-test/conductor-workloads/workloads/ergo-tessera/08-model-stage-local-a721.yaml
+#   kubectl -n llm-test get jobs -w
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-stage-a721-sextant
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: models-local-a721}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: models-local-a721}
+    spec:
+      nodeName: sextant
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: stage
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SRC=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/a721509ad2bd0180d6727d3f7552eb4549ddaa24
+              BASE=/models-local/ergo-2p5
+              DST=/models-local/ergo-2p5-a721
+              test -s /models/.ergo-tessera-a721-complete.json || { echo "FATAL: a721 weights receipt missing" >&2; exit 1; }
+              test -s "$BASE/.stage-complete.json" || { echo "FATAL: base local stage missing" >&2; exit 1; }
+              test -s "$SRC/dense/exlr8-dense-000.safetensors" || { echo "FATAL: a721 dense missing" >&2; exit 1; }
+              if [ -s "$DST/.stage-complete.json" ]; then echo "stage already complete: $DST"; exit 0; fi
+              rm -rf "$DST"
+              mkdir -p "$DST"
+              cp -al "$BASE/." "$DST/"
+              rm -f "$DST/.stage-complete.json"
+              rm -rf "$DST/dense"
+              mkdir -p "$DST/dense" "$DST/manifests" "$DST/experts"
+              cp "$SRC/dense/"*.safetensors "$DST/dense/"
+              cp "$SRC/manifests/exlr8-manifest-exlr8-2p5.json" "$DST/manifests/"
+              for f in "$SRC"/experts/*.safetensors; do
+                [ -e "$f" ] || continue
+                ln -sfn "$(readlink -f "$f")" "$DST/experts/$(basename "$f")"
+              done
+              dense_count=$(ls "$DST/dense/"*.safetensors | wc -l)
+              dense0_bytes=$(stat -c %s "$DST/dense/exlr8-dense-000.safetensors")
+              test "$dense_count" -eq 65 || { echo "FATAL: dense_count=$dense_count != 65" >&2; exit 1; }
+              test "$dense0_bytes" = "709565952" || { echo "FATAL: dense0_bytes=$dense0_bytes != 709565952" >&2; exit 1; }
+              echo '{"staged": true, "profile": "exlr8-2p5-a721", "node": "'"$(hostname)"'", "date": "'"$(date -u +%FT%TZ)"'"}' > "$DST/.stage-complete.json"
+              echo "stage complete: $DST"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-stage-a721-chronometer
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: models-local-a721}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: models-local-a721}
+    spec:
+      nodeName: chronometer
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: stage
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SRC=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/a721509ad2bd0180d6727d3f7552eb4549ddaa24
+              BASE=/models-local/ergo-2p5
+              DST=/models-local/ergo-2p5-a721
+              test -s /models/.ergo-tessera-a721-complete.json || { echo "FATAL: a721 weights receipt missing" >&2; exit 1; }
+              test -s "$BASE/.stage-complete.json" || { echo "FATAL: base local stage missing" >&2; exit 1; }
+              test -s "$SRC/dense/exlr8-dense-000.safetensors" || { echo "FATAL: a721 dense missing" >&2; exit 1; }
+              if [ -s "$DST/.stage-complete.json" ]; then echo "stage already complete: $DST"; exit 0; fi
+              rm -rf "$DST"
+              mkdir -p "$DST"
+              cp -al "$BASE/." "$DST/"
+              rm -f "$DST/.stage-complete.json"
+              rm -rf "$DST/dense"
+              mkdir -p "$DST/dense" "$DST/manifests" "$DST/experts"
+              cp "$SRC/dense/"*.safetensors "$DST/dense/"
+              cp "$SRC/manifests/exlr8-manifest-exlr8-2p5.json" "$DST/manifests/"
+              for f in "$SRC"/experts/*.safetensors; do
+                [ -e "$f" ] || continue
+                ln -sfn "$(readlink -f "$f")" "$DST/experts/$(basename "$f")"
+              done
+              dense_count=$(ls "$DST/dense/"*.safetensors | wc -l)
+              dense0_bytes=$(stat -c %s "$DST/dense/exlr8-dense-000.safetensors")
+              test "$dense_count" -eq 65 || { echo "FATAL: dense_count=$dense_count != 65" >&2; exit 1; }
+              test "$dense0_bytes" = "709565952" || { echo "FATAL: dense0_bytes=$dense0_bytes != 709565952" >&2; exit 1; }
+              echo '{"staged": true, "profile": "exlr8-2p5-a721", "node": "'"$(hostname)"'", "date": "'"$(date -u +%FT%TZ)"'"}' > "$DST/.stage-complete.json"
+              echo "stage complete: $DST"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-stage-a721-octant
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: models-local-a721}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: models-local-a721}
+    spec:
+      nodeName: octant
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: stage
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SRC=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/a721509ad2bd0180d6727d3f7552eb4549ddaa24
+              BASE=/models-local/ergo-2p5
+              DST=/models-local/ergo-2p5-a721
+              test -s /models/.ergo-tessera-a721-complete.json || { echo "FATAL: a721 weights receipt missing" >&2; exit 1; }
+              test -s "$BASE/.stage-complete.json" || { echo "FATAL: base local stage missing" >&2; exit 1; }
+              test -s "$SRC/dense/exlr8-dense-000.safetensors" || { echo "FATAL: a721 dense missing" >&2; exit 1; }
+              if [ -s "$DST/.stage-complete.json" ]; then echo "stage already complete: $DST"; exit 0; fi
+              rm -rf "$DST"
+              mkdir -p "$DST"
+              cp -al "$BASE/." "$DST/"
+              rm -f "$DST/.stage-complete.json"
+              rm -rf "$DST/dense"
+              mkdir -p "$DST/dense" "$DST/manifests" "$DST/experts"
+              cp "$SRC/dense/"*.safetensors "$DST/dense/"
+              cp "$SRC/manifests/exlr8-manifest-exlr8-2p5.json" "$DST/manifests/"
+              for f in "$SRC"/experts/*.safetensors; do
+                [ -e "$f" ] || continue
+                ln -sfn "$(readlink -f "$f")" "$DST/experts/$(basename "$f")"
+              done
+              dense_count=$(ls "$DST/dense/"*.safetensors | wc -l)
+              dense0_bytes=$(stat -c %s "$DST/dense/exlr8-dense-000.safetensors")
+              test "$dense_count" -eq 65 || { echo "FATAL: dense_count=$dense_count != 65" >&2; exit 1; }
+              test "$dense0_bytes" = "709565952" || { echo "FATAL: dense0_bytes=$dense0_bytes != 709565952" >&2; exit 1; }
+              echo '{"staged": true, "profile": "exlr8-2p5-a721", "node": "'"$(hostname)"'", "date": "'"$(date -u +%FT%TZ)"'"}' > "$DST/.stage-complete.json"
+              echo "stage complete: $DST"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-stage-a721-astrolabe
+  namespace: llm-test
+  labels: {lane: ergo-tessera, stage: models-local-a721}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {lane: ergo-tessera, stage: models-local-a721}
+    spec:
+      nodeName: astrolabe
+      restartPolicy: Never
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: stage
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              SRC=/models/.cache/huggingface/hub/models--kindlingai--amazon-ergo-exlr8-k2-k3-k4/snapshots/a721509ad2bd0180d6727d3f7552eb4549ddaa24
+              BASE=/models-local/ergo-2p5
+              DST=/models-local/ergo-2p5-a721
+              test -s /models/.ergo-tessera-a721-complete.json || { echo "FATAL: a721 weights receipt missing" >&2; exit 1; }
+              test -s "$BASE/.stage-complete.json" || { echo "FATAL: base local stage missing" >&2; exit 1; }
+              test -s "$SRC/dense/exlr8-dense-000.safetensors" || { echo "FATAL: a721 dense missing" >&2; exit 1; }
+              if [ -s "$DST/.stage-complete.json" ]; then echo "stage already complete: $DST"; exit 0; fi
+              rm -rf "$DST"
+              mkdir -p "$DST"
+              cp -al "$BASE/." "$DST/"
+              rm -f "$DST/.stage-complete.json"
+              rm -rf "$DST/dense"
+              mkdir -p "$DST/dense" "$DST/manifests" "$DST/experts"
+              cp "$SRC/dense/"*.safetensors "$DST/dense/"
+              cp "$SRC/manifests/exlr8-manifest-exlr8-2p5.json" "$DST/manifests/"
+              for f in "$SRC"/experts/*.safetensors; do
+                [ -e "$f" ] || continue
+                ln -sfn "$(readlink -f "$f")" "$DST/experts/$(basename "$f")"
+              done
+              dense_count=$(ls "$DST/dense/"*.safetensors | wc -l)
+              dense0_bytes=$(stat -c %s "$DST/dense/exlr8-dense-000.safetensors")
+              test "$dense_count" -eq 65 || { echo "FATAL: dense_count=$dense_count != 65" >&2; exit 1; }
+              test "$dense0_bytes" = "709565952" || { echo "FATAL: dense0_bytes=$dense0_bytes != 709565952" >&2; exit 1; }
+              echo '{"staged": true, "profile": "exlr8-2p5-a721", "node": "'"$(hostname)"'", "date": "'"$(date -u +%FT%TZ)"'"}' > "$DST/.stage-complete.json"
+              echo "stage complete: $DST"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: models-local, mountPath: /models-local}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: models-local
+          hostPath: {path: /var/lib/tessera-stage, type: DirectoryOrCreate}
