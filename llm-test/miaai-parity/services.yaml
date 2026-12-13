@@ -1111,6 +1111,10 @@ spec:
     metadata:
       labels:
         app: ai-proxy
+      # config.yaml is mounted with subPath; bump this when it changes so
+      # LiteLLM reloads the ConfigMap on a safe rolling restart.
+      annotations:
+        homelab.io/config-revision: "ergo-512k-20261213"
     spec:
       securityContext:
         seccompProfile:
@@ -1460,6 +1464,10 @@ spec:
       labels:
         app: ai-proxy-test
         role: gated-test-endpoint
+      # config.yaml is mounted with subPath; bump this when it changes so
+      # LiteLLM reloads the ConfigMap on a safe rolling restart.
+      annotations:
+        homelab.io/config-revision: "ergo-512k-20261213"
     spec:
       securityContext:
         seccompProfile:
