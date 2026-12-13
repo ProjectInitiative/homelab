@@ -937,7 +937,7 @@ catalog:
     syncPolicy:
       automated:
         prune: true
-        selfHeal: true
+        selfHeal: false
       syncOptions:
         - ServerSideApply=true
         - SkipDryRunOnMissingResource=true
