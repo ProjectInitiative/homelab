@@ -379,7 +379,6 @@ apps:
               - group-listen=:13913
               - group-advertise=auto-c7
               - rdma-network=mlx5_0:mlx5_1:mlx5_2:mlx5_3
-              - peer-range-read
               - group-heartbeat=5s
               - remote-timeout=60s
           # RSA passphrase no longer injected per-mount here: the shared
