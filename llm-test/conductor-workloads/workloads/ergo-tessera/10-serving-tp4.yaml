@@ -293,7 +293,7 @@ data:
       --host 0.0.0.0 --port 8000 \
       --rank "$rank" --peers "$peers" \
       --weight-dtype mxfp8 --head-dtype mxfp8 --dtype :operand=bf16 \
-      --moe ep --sums host --sum-wire bf16 --explain-lowering \
+      --moe ep --sums arx --ring mlx5_0:3,mlx5_2:3/mlx5_1:3,mlx5_3:3 --sum-wire fp8 --shape arx_sum:split_phase=0 \
       --max-model-len 524288 --slots 6 --kv-dtype fp8 --kv-cache-tokens 2097152 \
       --max-batch-rows 1024 --reuse-prefix --sampling-defaults model \
       --kernel-cache /kernels --reads direct
@@ -347,7 +347,7 @@ spec:
       # bounded retry, fails closed below 115 GiB host-visible.
       initContainers:
         - name: reclaim-vm-cache
-          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-patience-arm64@sha256:1a7bd562f38b3f564168cc7609dd79217a48b0ba0acdf5e34c206d369f251c4e
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -372,7 +372,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: tesserax
-          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-patience-arm64@sha256:1a7bd562f38b3f564168cc7609dd79217a48b0ba0acdf5e34c206d369f251c4e
           imagePullPolicy: IfNotPresent
           securityContext:
             capabilities:
@@ -482,7 +482,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       initContainers:
         - name: reclaim-vm-cache
-          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-patience-arm64@sha256:1a7bd562f38b3f564168cc7609dd79217a48b0ba0acdf5e34c206d369f251c4e
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -507,7 +507,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: tesserax
-          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-patience-arm64@sha256:1a7bd562f38b3f564168cc7609dd79217a48b0ba0acdf5e34c206d369f251c4e
           imagePullPolicy: IfNotPresent
           securityContext:
             capabilities:
@@ -602,7 +602,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       initContainers:
         - name: reclaim-vm-cache
-          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-patience-arm64@sha256:1a7bd562f38b3f564168cc7609dd79217a48b0ba0acdf5e34c206d369f251c4e
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -627,7 +627,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: tesserax
-          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-patience-arm64@sha256:1a7bd562f38b3f564168cc7609dd79217a48b0ba0acdf5e34c206d369f251c4e
           imagePullPolicy: IfNotPresent
           securityContext:
             capabilities:
@@ -722,7 +722,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       initContainers:
         - name: reclaim-vm-cache
-          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-patience-arm64@sha256:1a7bd562f38b3f564168cc7609dd79217a48b0ba0acdf5e34c206d369f251c4e
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -747,7 +747,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: tesserax
-          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.6.10-patience-arm64@sha256:9f1c04a6997691eb1b04694da10df9352cf3744625e8c50d5405e12c8b6a243d
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-patience-arm64@sha256:1a7bd562f38b3f564168cc7609dd79217a48b0ba0acdf5e34c206d369f251c4e
           imagePullPolicy: IfNotPresent
           securityContext:
             capabilities:
