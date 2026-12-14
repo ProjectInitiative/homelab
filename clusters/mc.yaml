@@ -358,7 +358,7 @@ apps:
           - pvcSelector:
               matchName: model-cache-ephemeral-v2
               matchStorageClassName: juicefs-cache-sc
-            ceMountImage: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:c90dece2-rdma-arm64@sha256:bd560a4bb3d4de32eb9bc97d95295be2f0f2b279249102a6cc2cc51d153d54de
+            ceMountImage: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:e4a3547e-rdma-arm64@sha256:d45435dc3aab03632daad293fc2a685f84a430944091d994a50f105e97a7bb9c
             hostNetwork: true
             dnsPolicy: ClusterFirstWithHostNet
             # 2026-12-12: 2p5 expert reads OOMKilled this mount at 6Gi and
