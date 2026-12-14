@@ -21,6 +21,7 @@ data:
           max_input_tokens: 512000
           max_output_tokens: 32768
           max_tokens: 512000
+          disable_background_health_check: true
       - model_name: qwen3.8-flash-next-halogen
         litellm_params:
           model: openai/qwen3.8-flash-next-halogen
@@ -39,6 +40,7 @@ data:
           max_input_tokens: 512000
           max_output_tokens: 32768
           max_tokens: 512000
+          disable_background_health_check: true
       - model_name: qwen3.8-flash-next-halogen-gated
         litellm_params:
           model: openai/qwen3.8-flash-next-halogen
@@ -1114,7 +1116,7 @@ spec:
       # config.yaml is mounted with subPath; bump this when it changes so
       # LiteLLM reloads the ConfigMap on a safe rolling restart.
       annotations:
-        homelab.io/config-revision: "ergo-512k-20261213"
+        homelab.io/config-revision: "ergo-512k-nohc-20261214"
     spec:
       securityContext:
         seccompProfile:
@@ -1185,7 +1187,7 @@ spec:
               memory: 2Gi
           env:
             - name: AI_GATE_URL
-              value: http://cygnet-gate.llm-test.svc.cluster.local:8009/v1/systemone
+              value: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1/systemone
             - name: AI_GATE_FAIL_MODE
               value: closed
             # Timeout applies to each dispatched classifier request, not the
@@ -1395,6 +1397,7 @@ data:
           max_input_tokens: 512000
           max_output_tokens: 32768
           max_tokens: 512000
+          disable_background_health_check: true
       - model_name: qwen3.8-flash-next-halogen
         litellm_params:
           model: openai/qwen3.8-flash-next-halogen
@@ -1467,7 +1470,7 @@ spec:
       # config.yaml is mounted with subPath; bump this when it changes so
       # LiteLLM reloads the ConfigMap on a safe rolling restart.
       annotations:
-        homelab.io/config-revision: "ergo-512k-20261213"
+        homelab.io/config-revision: "ergo-512k-nohc-20261214"
     spec:
       securityContext:
         seccompProfile:
@@ -1520,7 +1523,7 @@ spec:
               memory: 2Gi
           env:
             - name: AI_GATE_URL
-              value: http://cygnet-gate.llm-test.svc.cluster.local:8009/v1/systemone
+              value: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1/systemone
             - name: AI_GATE_FAIL_MODE
               value: closed
             # 3 concurrent cold-JIT prompt shapes exceeded 5s on first hit;
@@ -1899,7 +1902,7 @@ spec:
               memory: 2Gi
           env:
             - name: AI_GATE_URL
-              value: http://cygnet-gate.llm-test.svc.cluster.local:8009/v1/systemone
+              value: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1/systemone
             - name: AI_GATE_INSPECTOR_URL
               value: http://localhost:8770
             # durable decision log -> model-cache-ephemeral-v2 PVC subPath rkcls-decisions
