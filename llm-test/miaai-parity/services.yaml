@@ -1187,7 +1187,7 @@ spec:
               memory: 2Gi
           env:
             - name: AI_GATE_URL
-              value: http://cygnet-gate.llm-test.svc.cluster.local:8009/v1/systemone
+              value: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1/systemone
             - name: AI_GATE_FAIL_MODE
               value: closed
             # Timeout applies to each dispatched classifier request, not the
@@ -1523,7 +1523,7 @@ spec:
               memory: 2Gi
           env:
             - name: AI_GATE_URL
-              value: http://cygnet-gate.llm-test.svc.cluster.local:8009/v1/systemone
+              value: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1/systemone
             - name: AI_GATE_FAIL_MODE
               value: closed
             # 3 concurrent cold-JIT prompt shapes exceeded 5s on first hit;
@@ -1902,7 +1902,7 @@ spec:
               memory: 2Gi
           env:
             - name: AI_GATE_URL
-              value: http://cygnet-gate.llm-test.svc.cluster.local:8009/v1/systemone
+              value: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1/systemone
             - name: AI_GATE_INSPECTOR_URL
               value: http://localhost:8770
             # durable decision log -> model-cache-ephemeral-v2 PVC subPath rkcls-decisions
