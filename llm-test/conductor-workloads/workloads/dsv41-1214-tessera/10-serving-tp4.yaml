@@ -1,0 +1,668 @@
+# DeepSeek-V4.1-Flash-1214 on tessera, TP=4 — STAGED, NOT ACTIVE.
+#
+# This lane is the Tessera counterpart of kindlingai/recipes
+# deepseek-v4.1-flash/dgx-spark/4x/exlr8-gr8, using the pmul1x-f16
+# multi-width quant from campfire job ds41-1214-pmul1x.
+#
+# Prerequisites before promotion (see README.md):
+#   1. Build/pin the DS41-enabled tessera image (image/ directory). The
+#      image tag below is the expected build output; replace it with the
+#      immutable tag@sha256 digest after the build.
+#   2. Fill 00-pin.yaml with the real HF repo, full commit, and manifest.
+#   3. Run the suspended pull Job and wait for its receipt.
+#   4. Keep this ManagedWorkload Standby until an exclusive 4-node window.
+#
+# Design choices:
+#   - TP=4, one rank per DGX node, free placement + anti-affinity. No ARX:
+#     --sums host over the pod network is the safe baseline; RoCE/ARX can be
+#     tuned after the first successful plan/serve.
+#   - --moe ep (expert parallel) spreads 384 experts across four ranks.
+#   - Direct /models reads, no node-local staging: DS41's dense/Engram set is
+#     too large to copy to every node. TESSERA_JOIN_PATIENCE=1800 (lane image)
+#     absorbs network-load variance; the shared cohort barrier keeps ranks
+#     aligned and avoids stale DNS endpoints.
+#   - No --allow-weight-streaming and no speculative draft in the first
+#     profile. Start at 256K context / 8 slots / 2M-token fp8 KV pool. If the
+#     planner rejects it, lower context/slots or choose a narrower manifest.
+#   - Kernel cache lives in the shared tessera-kernel-cache PVC under
+#     /kernels/ds41-1214 (per-model subdirectory).
+#
+# desiredState is runtime-only (operator policy 2026-11-11): the
+# ManagedWorkload registers Standby; promote via SSA/patch, never Git.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dsv41-1214-tessera-head-rendezvous
+  namespace: llm-test
+  labels: {lane: dsv41-1214-tessera}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: dsv41-1214-tessera-head}
+  ports:
+    - {name: meet, port: 29600, targetPort: 29600, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dsv41-1214-tessera-worker-a-rendezvous
+  namespace: llm-test
+  labels: {lane: dsv41-1214-tessera}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: dsv41-1214-tessera-worker-a}
+  ports:
+    - {name: meet, port: 29600, targetPort: 29600, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dsv41-1214-tessera-worker-b-rendezvous
+  namespace: llm-test
+  labels: {lane: dsv41-1214-tessera}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: dsv41-1214-tessera-worker-b}
+  ports:
+    - {name: meet, port: 29600, targetPort: 29600, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dsv41-1214-tessera-worker-c-rendezvous
+  namespace: llm-test
+  labels: {lane: dsv41-1214-tessera}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: dsv41-1214-tessera-worker-c}
+  ports:
+    - {name: meet, port: 29600, targetPort: 29600, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dsv41-1214-tessera-api
+  namespace: llm-test
+  labels: {lane: dsv41-1214-tessera}
+spec:
+  selector: {app: dsv41-1214-tessera-head}
+  ports:
+    - {name: http, port: 8000, targetPort: 8000, protocol: TCP}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dsv41-1214-tessera-launch
+  namespace: llm-test
+  labels: {lane: dsv41-1214-tessera}
+data:
+  discover-peers.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    rank=${RANK:?RANK required (0-3)}
+    ns=${POD_NS:?downward API namespace required}
+    svcs=(dsv41-1214-tessera-head-rendezvous dsv41-1214-tessera-worker-a-rendezvous dsv41-1214-tessera-worker-b-rendezvous dsv41-1214-tessera-worker-c-rendezvous)
+    ips=()
+    for attempt in $(seq 1 60); do
+      ips=()
+      resolved=1
+      for i in 0 1 2 3; do
+        if [ "$i" = "$rank" ]; then
+          ip=${POD_IP:?downward API podIP required}
+        else
+          mapfile -t answers < <(getent ahostsv4 "${svcs[$i]}.$ns.svc.cluster.local" 2>/dev/null | awk '{print $1}' | sort -u)
+          if [ "${#answers[@]}" -ne 1 ]; then resolved=0; break; fi
+          ip=${answers[0]}
+        fi
+        ips+=("$ip")
+      done
+      if [ "$resolved" -eq 1 ]; then
+        unique=$(printf '%s\n' "${ips[@]}" | sort -u | awk 'END {print NR}')
+        [ "$unique" -eq 4 ] && break
+      fi
+      if [ "$attempt" -eq 60 ]; then
+        echo "rank $rank: peer endpoints not unique after 60 attempts: ${ips[*]}" >&2
+        exit 1
+      fi
+      echo "rank $rank: waiting for one distinct endpoint per rank ($attempt/60)" >&2
+      sleep 10
+    done
+    joined=$(IFS=,; echo "${ips[*]}")
+    echo "$joined" | sed 's/,/:29600,/g; s/$/:29600/'
+  launch-rank.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    rank=${RANK:?RANK required (0-3)}
+    cohort=${TESSERA_COHORT:?shared rollout cohort required}
+    repo=${MODEL_REPO:?}
+    rev=${MODEL_REV:?}
+    manifest=${MODEL_MANIFEST:?}
+    if [ "$repo" = "DS41_REPO" ] || [ "$rev" = "DS41_REV" ] || [ "$manifest" = "DS41_MANIFEST" ]; then
+      echo "dsv41-1214-tessera: model pin is still a placeholder; edit 00-pin.yaml" >&2
+      exit 78
+    fi
+    model=/models/.cache/huggingface/hub/models--${repo//\//--}/snapshots/$rev
+    marker=/models/.dsv41-1214-tessera-download-complete.json
+    test -s "$marker" || { echo "pull receipt missing: $marker" >&2; exit 1; }
+    grep -q "\"revision\": \"$rev\"" "$marker" || { echo "pull receipt revision does not match $rev" >&2; exit 1; }
+    test -s "$model/config.json" || { echo "model snapshot incomplete: $model" >&2; exit 1; }
+    test -s "$model/manifests/exlr8-manifest-$manifest.json" || { echo "manifest missing: exlr8-manifest-$manifest.json" >&2; exit 1; }
+    # Wait out the post-reboot FUSE heal window instead of crash-looping.
+    for i in $(seq 1 120); do
+      if head -c 1 "$marker" >/dev/null 2>&1 \
+         && touch "/kernels/.mount-check.$$" 2>/dev/null; then
+        rm -f "/kernels/.mount-check.$$" 2>/dev/null || true
+        [ "$i" -gt 1 ] && echo "rank $rank: mounts healthy after $i poll(s)"
+        break
+      fi
+      [ "$i" = "120" ] && { echo "rank $rank: mounts never became usable (EIO)" >&2; exit 1; }
+      sleep 5
+    done
+    # Cohort-scoped barrier: all four new ranks must be present before any
+    # resolves peers or execs. TESSERA_JOIN_PATIENCE=1800 covers load-time
+    # variance after exec; the barrier avoids stale endpoints during rollout.
+    bar="/kernels/.join/${cohort}"
+    mkdir -p "$bar"
+    find /kernels/.join -maxdepth 1 -mindepth 1 -type d ! -name "${cohort}" -mmin +120 -exec rm -rf {} + 2>/dev/null || true
+    ( while true; do touch "$bar/rank-$rank"; sleep 2; done ) &
+    for i in $(seq 1 900); do
+      fresh=0
+      now=$(date +%s)
+      for r in 0 1 2 3; do
+        m=$(stat -c %Y "$bar/rank-$r" 2>/dev/null) || m=0
+        [ $(( now - m )) -lt 6 ] && fresh=$((fresh+1))
+      done
+      [ "$fresh" -ge 4 ] && { echo "rank $rank: join barrier complete ($i poll(s))"; break; }
+      [ "$i" = "900" ] && { echo "rank $rank: join barrier timeout ($fresh/4 fresh)" >&2; exit 1; }
+      sleep 1
+    done
+    # Let CoreDNS's 30s cache expire, then require one distinct endpoint/rank.
+    sleep 35
+    peers=$(/launch/discover-peers.sh)
+    echo "rank $rank: peers=$peers manifest=$manifest moe=ep sums=host"
+    if [ "$rank" != "0" ]; then
+      head_ip=${peers%%,*}
+      head_ip=${head_ip%%:*}
+      # Probe HTTP, never the meet port: a connect-and-close poisons the
+      # tessera rank handshake on 29600.
+      for i in $(seq 1 600); do
+        if (exec 3<>"/dev/tcp/$head_ip/8000") 2>/dev/null; then
+          exec 3>&- 3<&- || true
+          echo "rank $rank: rank 0 http port is up after $i probe(s)"
+          sleep 2
+          break
+        fi
+        [ "$i" = "600" ] && { echo "rank 0 http port never came up" >&2; exit 1; }
+        sleep 1
+      done
+    fi
+    export HF_HOME=/models/.cache/huggingface HF_HUB_OFFLINE=1 HOME=/cache
+    mkdir -p /kernels/ds41-1214
+    exec tesserax --model "$model" serve \
+      --manifest "$manifest" --served-model-name deepseek-v4.1-flash \
+      --host 0.0.0.0 --port 8000 \
+      --rank "$rank" --peers "$peers" \
+      --moe ep --sums host \
+      --max-model-len 262144 --slots 8 --kv-dtype fp8 --kv-cache-tokens 2097152 \
+      --max-batch-rows 1024 --reuse-prefix --sampling-defaults model \
+      --kernel-cache /kernels/ds41-1214 --reads direct
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsv41-1214-tessera-head
+  namespace: llm-test
+  labels: {app: dsv41-1214-tessera-head, lane: dsv41-1214-tessera, serving.homelab.io/alias: dgx-spark}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dsv41-1214-tessera-head}
+  template:
+    metadata:
+      labels: {app: dsv41-1214-tessera-head, lane: dsv41-1214-tessera, serving.homelab.io/alias: dgx-spark}
+      annotations: {lane.homelab.io/script-rev: "1"}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      hostNetwork: false
+      dnsPolicy: ClusterFirst
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      runtimeClassName: nvidia-rdma
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {lane: dsv41-1214-tessera}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: reclaim-vm-cache
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-ds41-ed07b9a-patience-arm64
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${DS41_MIN_AVAIL_GIB:-115} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: DS41_MIN_AVAIL_GIB, value: "115"}
+          securityContext: {privileged: true}
+      containers:
+        - name: tesserax
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-ds41-ed07b9a-patience-arm64
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add: [IPC_LOCK]
+          command: ["/bin/bash", "-ec"]
+          args: ["/launch/launch-rank.sh"]
+          ports:
+            - {name: http, containerPort: 8000, protocol: TCP}
+            - {name: meet, containerPort: 29600, protocol: TCP}
+          env:
+            - {name: RANK, value: "0"}
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: HOME, value: /cache}
+            - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+            - {name: TESSERA_MEMORY, value: "108G"}
+            - {name: TESSERA_COHORT, value: "1"}
+            - {name: TESSERA_JOIN_PATIENCE, value: "1800"}
+            - name: MODEL_REPO
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: repo}}
+            - name: MODEL_REV
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: rev}}
+            - name: MODEL_MANIFEST
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: manifest}}
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 540
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "16", memory: 112Gi, nvidia.com/gpu: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: kernels, mountPath: /kernels}
+            - {name: cache, mountPath: /cache}
+            - {name: launch, mountPath: /launch}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: kernels
+          persistentVolumeClaim: {claimName: tessera-kernel-cache}
+        - name: cache
+          emptyDir: {}
+        - name: launch
+          configMap: {name: dsv41-1214-tessera-launch, defaultMode: 0755}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsv41-1214-tessera-worker-a
+  namespace: llm-test
+  labels: {app: dsv41-1214-tessera-worker-a, lane: dsv41-1214-tessera}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dsv41-1214-tessera-worker-a}
+  template:
+    metadata:
+      labels: {app: dsv41-1214-tessera-worker-a, lane: dsv41-1214-tessera}
+      annotations: {lane.homelab.io/script-rev: "1"}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      hostNetwork: false
+      dnsPolicy: ClusterFirst
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      runtimeClassName: nvidia-rdma
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {lane: dsv41-1214-tessera}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: reclaim-vm-cache
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-ds41-ed07b9a-patience-arm64
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${DS41_MIN_AVAIL_GIB:-115} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: DS41_MIN_AVAIL_GIB, value: "115"}
+          securityContext: {privileged: true}
+      containers:
+        - name: tesserax
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-ds41-ed07b9a-patience-arm64
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add: [IPC_LOCK]
+          command: ["/bin/bash", "-ec"]
+          args: ["/launch/launch-rank.sh"]
+          ports:
+            - {name: http, containerPort: 8000, protocol: TCP}
+            - {name: meet, containerPort: 29600, protocol: TCP}
+          env:
+            - {name: RANK, value: "1"}
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: HOME, value: /cache}
+            - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+            - {name: TESSERA_MEMORY, value: "108G"}
+            - {name: TESSERA_COHORT, value: "1"}
+            - {name: TESSERA_JOIN_PATIENCE, value: "1800"}
+            - name: MODEL_REPO
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: repo}}
+            - name: MODEL_REV
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: rev}}
+            - name: MODEL_MANIFEST
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: manifest}}
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 540
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "16", memory: 112Gi, nvidia.com/gpu: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: kernels, mountPath: /kernels}
+            - {name: cache, mountPath: /cache}
+            - {name: launch, mountPath: /launch}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: kernels
+          persistentVolumeClaim: {claimName: tessera-kernel-cache}
+        - name: cache
+          emptyDir: {}
+        - name: launch
+          configMap: {name: dsv41-1214-tessera-launch, defaultMode: 0755}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsv41-1214-tessera-worker-b
+  namespace: llm-test
+  labels: {app: dsv41-1214-tessera-worker-b, lane: dsv41-1214-tessera}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dsv41-1214-tessera-worker-b}
+  template:
+    metadata:
+      labels: {app: dsv41-1214-tessera-worker-b, lane: dsv41-1214-tessera}
+      annotations: {lane.homelab.io/script-rev: "1"}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      hostNetwork: false
+      dnsPolicy: ClusterFirst
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      runtimeClassName: nvidia-rdma
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {lane: dsv41-1214-tessera}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: reclaim-vm-cache
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-ds41-ed07b9a-patience-arm64
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${DS41_MIN_AVAIL_GIB:-115} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: DS41_MIN_AVAIL_GIB, value: "115"}
+          securityContext: {privileged: true}
+      containers:
+        - name: tesserax
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-ds41-ed07b9a-patience-arm64
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add: [IPC_LOCK]
+          command: ["/bin/bash", "-ec"]
+          args: ["/launch/launch-rank.sh"]
+          ports:
+            - {name: http, containerPort: 8000, protocol: TCP}
+            - {name: meet, containerPort: 29600, protocol: TCP}
+          env:
+            - {name: RANK, value: "2"}
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: HOME, value: /cache}
+            - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+            - {name: TESSERA_MEMORY, value: "108G"}
+            - {name: TESSERA_COHORT, value: "1"}
+            - {name: TESSERA_JOIN_PATIENCE, value: "1800"}
+            - name: MODEL_REPO
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: repo}}
+            - name: MODEL_REV
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: rev}}
+            - name: MODEL_MANIFEST
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: manifest}}
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 540
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "16", memory: 112Gi, nvidia.com/gpu: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: kernels, mountPath: /kernels}
+            - {name: cache, mountPath: /cache}
+            - {name: launch, mountPath: /launch}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: kernels
+          persistentVolumeClaim: {claimName: tessera-kernel-cache}
+        - name: cache
+          emptyDir: {}
+        - name: launch
+          configMap: {name: dsv41-1214-tessera-launch, defaultMode: 0755}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsv41-1214-tessera-worker-c
+  namespace: llm-test
+  labels: {app: dsv41-1214-tessera-worker-c, lane: dsv41-1214-tessera}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dsv41-1214-tessera-worker-c}
+  template:
+    metadata:
+      labels: {app: dsv41-1214-tessera-worker-c, lane: dsv41-1214-tessera}
+      annotations: {lane.homelab.io/script-rev: "1"}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      hostNetwork: false
+      dnsPolicy: ClusterFirst
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      runtimeClassName: nvidia-rdma
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {lane: dsv41-1214-tessera}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: reclaim-vm-cache
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-ds41-ed07b9a-patience-arm64
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${DS41_MIN_AVAIL_GIB:-115} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: DS41_MIN_AVAIL_GIB, value: "115"}
+          securityContext: {privileged: true}
+      containers:
+        - name: tesserax
+          image: local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-ds41-ed07b9a-patience-arm64
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add: [IPC_LOCK]
+          command: ["/bin/bash", "-ec"]
+          args: ["/launch/launch-rank.sh"]
+          ports:
+            - {name: http, containerPort: 8000, protocol: TCP}
+            - {name: meet, containerPort: 29600, protocol: TCP}
+          env:
+            - {name: RANK, value: "3"}
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: POD_NS, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: HOME, value: /cache}
+            - {name: TESSERA_KERNEL_CACHE, value: /kernels}
+            - {name: TESSERA_MEMORY, value: "108G"}
+            - {name: TESSERA_COHORT, value: "1"}
+            - {name: TESSERA_JOIN_PATIENCE, value: "1800"}
+            - name: MODEL_REPO
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: repo}}
+            - name: MODEL_REV
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: rev}}
+            - name: MODEL_MANIFEST
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: manifest}}
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 540
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "16", memory: 112Gi, nvidia.com/gpu: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: kernels, mountPath: /kernels}
+            - {name: cache, mountPath: /cache}
+            - {name: launch, mountPath: /launch}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: kernels
+          persistentVolumeClaim: {claimName: tessera-kernel-cache}
+        - name: cache
+          emptyDir: {}
+        - name: launch
+          configMap: {name: dsv41-1214-tessera-launch, defaultMode: 0755}

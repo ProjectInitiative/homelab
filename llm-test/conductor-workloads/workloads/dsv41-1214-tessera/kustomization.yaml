@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# dsv41-1214-tessera — DeepSeek-V4.1-Flash-1214 pmul1x-f16 on tessera, TP=4.
+#
+# STAGED: suspended pull, four-rank serving manifests, and a Standby
+# ManagedWorkload. The model pin (00-pin.yaml) and DS41-enabled engine image
+# are placeholders until the campfire quant and lane image build complete.
+# The one-shot image build lives in image/ and is deliberately NOT included:
+# it must never run from a routine Argo sync.
+
+resources:
+  - 00-pin.yaml
+  - 05-model-pull.yaml
+  - 10-serving-tp4.yaml
+  - managed-workload.yaml

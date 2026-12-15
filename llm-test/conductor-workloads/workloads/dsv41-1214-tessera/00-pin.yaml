@@ -1,0 +1,19 @@
+# Single source of truth for the not-yet-published DS41 1214 pmul1x-f16
+# release. Replace all three sentinels from the campfire job's resulting HF
+# repo before un-suspending the pull or promoting the lane.
+#
+# Expected shape (CONFIRM, do not assume):
+#   repo:     kindlingai/<deepseek-v4.1-flash-1214-exlr8-...>
+#   rev:      full 40-character Hugging Face commit
+#   manifest: manifest name without the "exlr8-manifest-" prefix/suffix,
+#             e.g. exlr8-2p5 if the release ships that mixed-width profile
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dsv41-1214-tessera-pin
+  namespace: llm-test
+  labels: {lane: dsv41-1214-tessera}
+data:
+  repo: DS41_REPO
+  rev: DS41_REV
+  manifest: DS41_MANIFEST

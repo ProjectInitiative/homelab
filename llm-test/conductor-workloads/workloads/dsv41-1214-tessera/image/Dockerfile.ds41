@@ -1,0 +1,31 @@
+# DS41-enabled tesserax for the dsv41-1214-tessera lane.
+#
+# Built from kindlingai/tessera feat/ds41-flash at the pinned commit, with
+# patience.patch applied (TESSERA_JOIN_PATIENCE, same operational need as the
+# ergo-tessera fork). This is intentionally a lane-local build recipe: the
+# ds41 arch is not in a published tessera release yet.
+#
+# Build context is the patched tessera checkout; see 00-image-build.yaml.
+ARG CUDA_IMAGE=nvidia/cuda:13.0.1-base-ubuntu24.04
+
+FROM rust:1.99.1-bookworm AS builder
+ARG TESSERA_COMMIT=ed07b9adbd6b2dea5615afd75a8bbde5f7f5d8ad
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    TESSERA_COMMIT="$TESSERA_COMMIT" \
+    cargo build --locked --release -p tessera-cli --bin tesserax --features cuda \
+    && cp target/release/tesserax /usr/local/bin/tesserax
+
+# The NVIDIA driver comes from the host through the container runtime. NVRTC
+# compiles the DS41 kernels at run time; libibverbs is needed by the comm layer.
+FROM ${CUDA_IMAGE} AS runtime
+ARG CUDA_PKG=13-0
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates cuda-nvrtc-${CUDA_PKG} libibverbs1 ibverbs-providers \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /usr/local/bin/tesserax /usr/local/bin/tesserax
+ENV TERN_TSP=0
+ENTRYPOINT ["tesserax"]

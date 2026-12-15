@@ -1,0 +1,167 @@
+# DeepSeek-V4.1-Flash-1214 pmul1x-f16 cache preload — STAGED, suspended.
+#
+# The campfire job ds41-1214-pmul1x is still encoding. The repo/revision/
+# manifest live in 00-pin.yaml as deliberate sentinels; this Job exits 78
+# before touching the network until all three are replaced with real values.
+#
+# Pull set: metadata + all manifests + dense (Engram/PLE included) + every
+# K2/K2.5/K3/K4 expert file + per-layer indexes + hashes. This is the full
+# multi-width release, so a different manifest can be selected later without
+# re-downloading. Resumable: backoffLimit max + OnFailure keeps .part files.
+#
+# Operator runbook (after editing 00-pin.yaml):
+#   kubectl apply -k llm-test/conductor-workloads/workloads/dsv41-1214-tessera
+#   kubectl -n llm-test patch job dsv41-1214-tessera-cache-pull-v1 --type=merge -p '{"spec":{"suspend":false}}'
+#   kubectl -n llm-test logs -f job/dsv41-1214-tessera-cache-pull-v1
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dsv41-1214-tessera-cache-pull-v1
+  namespace: llm-test
+  labels:
+    app: dsv41-1214-tessera-cache-pull
+    lane: dsv41-1214-tessera
+    purpose: model-cache-preload
+spec:
+  suspend: true
+  ttlSecondsAfterFinished: 604800
+  backoffLimit: 2147483647
+  activeDeadlineSeconds: 86400
+  template:
+    metadata:
+      labels:
+        app: dsv41-1214-tessera-cache-pull
+        lane: dsv41-1214-tessera
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      # CoreDNS has been intermittently flaky for HF from this cluster.
+      dnsPolicy: None
+      dnsConfig:
+        nameservers: [1.1.1.1, 8.8.8.8]
+        options:
+          - {name: timeout, value: "2"}
+          - {name: attempts, value: "1"}
+      nodeSelector: {kubernetes.io/arch: arm64}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: puller
+          image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            - {name: RATE, value: "100000000"}
+            - {name: MAX_FILE_WORKERS, value: "4"}
+            - {name: MAX_REPO_WORKERS, value: "1"}
+            - {name: PROGRESS_INTERVAL, value: "30"}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - {name: RECEIPT_PATH, value: /models/.dsv41-1214-tessera-pull-receipt.json}
+            - name: MODEL_REPO
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: repo}}
+            - name: MODEL_REV
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: rev}}
+            - name: MODEL_MANIFEST
+              valueFrom: {configMapKeyRef: {name: dsv41-1214-tessera-pin, key: manifest}}
+            - name: PULL_MODELS
+              value: "$(MODEL_REPO)@$(MODEL_REV)#config.json|generation_config.json|tokenizer*.json|chat_template*|LICENSE*|README.md|model.safetensors.index.json|manifests/*|dense/*|index-slices/*|experts/*.index.safetensors|experts/*.k2.safetensors|experts/*.k2p5.safetensors|experts/*.k3.safetensors|experts/*.k4.safetensors|hashes/*|set_id.txt"
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: huggingface
+                  key: HF_TOKEN
+                  optional: true
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              if [ "$MODEL_REPO" = "DS41_REPO" ] || [ "$MODEL_REV" = "DS41_REV" ] || [ "$MODEL_MANIFEST" = "DS41_MANIFEST" ]; then
+                echo "dsv41-1214-tessera: pin is still a placeholder." >&2
+                echo "Edit 00-pin.yaml from the campfire ds41-1214-pmul1x result, then re-apply." >&2
+                exit 78
+              fi
+              if ! [[ "$MODEL_REV" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "MODEL_REV must be a full 40-character commit, got: $MODEL_REV" >&2
+                exit 78
+              fi
+              marker=/models/.dsv41-1214-tessera-download-complete.json
+              snap=/models/.cache/huggingface/hub/models--${MODEL_REPO//\//--}/snapshots/$MODEL_REV
+              rm -f "$marker"
+              python3 /opt/puller/puller.py
+              python3 - "$snap" "$MODEL_REPO" "$MODEL_REV" "$MODEL_MANIFEST" "$marker" <<'PY'
+              import glob, hashlib, json, os, pathlib, sys
+              root = pathlib.Path(sys.argv[1])
+              repo, rev, manifest, marker = sys.argv[2], sys.argv[3], sys.argv[4], pathlib.Path(sys.argv[5])
+
+              required = ["config.json", "tokenizer.json", "tokenizer_config.json"]
+              missing = [n for n in required if not (root / n).is_file()]
+              if missing:
+                  raise SystemExit(f"missing metadata: {missing}")
+
+              cfg = json.loads((root / "config.json").read_text())
+              arch = cfg.get("model_type")
+              text_arch = (cfg.get("text_config") or {}).get("model_type")
+              if arch != "deepseek_v41" and text_arch != "deepseek_v41_text":
+                  raise SystemExit(f"not a DeepSeek-V4.1 config: model_type={arch!r} text={text_arch!r}")
+
+              manifests = sorted((root / "manifests").glob("*.json"))
+              if not manifests:
+                  raise SystemExit("no manifests/*.json downloaded")
+              names = [m.name for m in manifests]
+              want_manifest = root / "manifests" / f"exlr8-manifest-{manifest}.json"
+              if not want_manifest.is_file():
+                  raise SystemExit(f"selected manifest missing: {want_manifest.name}; have {names}")
+
+              counts = {w: len(list((root / "experts").glob(f"*.{w}.safetensors")))
+                        for w in ("k2", "k2p5", "k3", "k4", "index")}
+              for width, count in counts.items():
+                  if count == 0:
+                      raise SystemExit(f"no {width} expert files downloaded: {counts}")
+              dense = list((root / "dense").glob("*.safetensors"))
+              if not dense:
+                  raise SystemExit("no dense/*.safetensors downloaded")
+              engram = list((root / "dense").glob("*engram*")) + list((root / "engram").glob("*.safetensors"))
+              if not engram:
+                  print("WARNING: no Engram/PLE shards found; DS41 requires them", flush=True)
+              if not (root / "model.safetensors.index.json").is_file():
+                  print("WARNING: model.safetensors.index.json absent; Engram loader may not resolve shards", flush=True)
+
+              # Verify every downloaded file that has a published .sha256.
+              verified = 0
+              for h in sorted((root / "hashes").glob("*.sha256")):
+                  rel = h.relative_to(root / "hashes")
+                  target = root / rel.with_suffix("")
+                  if not target.is_file():
+                      continue  # hash for a file outside this pull's filter
+                  want = h.read_text().split()[0]
+                  got = hashlib.sha256(target.read_bytes()).hexdigest()
+                  if got != want:
+                      raise SystemExit(f"hash mismatch: {rel}")
+                  verified += 1
+              if verified == 0:
+                  print("WARNING: no hash sidecars verified (release may not ship hashes/)", flush=True)
+
+              total = sum(f.stat().st_size for f in root.rglob("*") if f.is_file())
+              receipt = {
+                  "checkpoint": repo,
+                  "revision": rev,
+                  "manifest": manifest,
+                  "manifests": names,
+                  "expert_files": counts,
+                  "dense_files": len(dense),
+                  "engram_files": len(engram),
+                  "hash_files_verified": verified,
+                  "bytes_on_disk": total,
+              }
+              marker.write_text(json.dumps(receipt, indent=2) + "\n")
+              print(f"verified {verified} hashed files, {total/2**30:.1f} GiB on disk", flush=True)
+              PY
+              echo "pull + verify complete: $marker"
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}

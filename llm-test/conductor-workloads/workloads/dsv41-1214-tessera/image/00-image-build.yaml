@@ -1,0 +1,129 @@
+# One-shot native arm64 BuildKit build of the DS41-enabled tessera image.
+#
+# Source: kindlingai/tessera feat/ds41-flash at
+#   ed07b9adbd6b2dea5615afd75a8bbde5f7f5d8ad
+# plus patience.patch (TESSERA_JOIN_PATIENCE). The ds41 arch is not in a
+# published tessera release, so this lane builds its own runtime image.
+#
+# NOT part of the lane kustomization and must not run during a routine Argo
+# sync. The build requests 32-48 GiB RAM on an arm64 DGX node; run it only
+# when that node is not hosting a resident serving lane.
+#
+#   kubectl apply -k llm-test/conductor-workloads/workloads/dsv41-1214-tessera/image
+#   kubectl -n llm-test patch job dsv41-1214-tessera-image-build --type=merge -p '{"spec":{"suspend":false}}'
+#   kubectl -n llm-test logs -f job/dsv41-1214-tessera-image-build
+#
+# Then pin the resulting digest in ../10-serving-tp4.yaml (all four image
+# fields). The build prints the pushed manifest digest at the end.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dsv41-1214-tessera-image-build
+  namespace: llm-test
+  annotations:
+    argocd.argoproj.io/hook: Skip
+  labels:
+    app: dsv41-1214-tessera-image-build
+    lane: dsv41-1214-tessera
+    purpose: image-build
+spec:
+  suspend: true
+  backoffLimit: 0
+  activeDeadlineSeconds: 10800
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      labels:
+        app: dsv41-1214-tessera-image-build
+        lane: dsv41-1214-tessera
+        purpose: image-build
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      dnsConfig:
+        nameservers: [172.16.1.1, 1.1.1.1]
+      securityContext:
+        fsGroup: 1000
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: buildkit
+          image: moby/buildkit:v0.26.2-rootless
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              set -eu
+              src=/workspace/src
+              commit=ed07b9adbd6b2dea5615afd75a8bbde5f7f5d8ad
+              test -s "$src/Dockerfile.ds41" || { echo "Dockerfile missing" >&2; exit 1; }
+              test "$(git -C "$src" rev-parse HEAD)" = "$commit"
+              grep -q 'TESSERA_JOIN_PATIENCE' "$src/frontend/comm/src/lib.rs"
+              image=local-registry.registry.svc.cluster.local:5000/homelab/tessera:0.7.7-ds41-ed07b9a-patience-arm64
+              echo "building $image from tessera $commit"
+              exec buildctl-daemonless.sh build \
+                --frontend dockerfile.v0 \
+                --local "context=$src" \
+                --local "dockerfile=$src" \
+                --opt filename=Dockerfile.ds41 \
+                --opt build-arg:TESSERA_COMMIT="$commit" \
+                --output "type=image,name=$image,push=true,oci-mediatypes=false" \
+                --progress=plain
+          env:
+            - name: BUILDKITD_FLAGS
+              value: "--oci-worker-no-process-sandbox --config=/build/buildkitd.toml"
+          resources:
+            requests: {cpu: "8", memory: 32Gi, ephemeral-storage: 40Gi}
+            limits: {cpu: "16", memory: 48Gi, ephemeral-storage: 55Gi}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile: {type: Unconfined}
+            appArmorProfile: {type: Unconfined}
+          volumeMounts:
+            - {name: workspace, mountPath: /workspace, readOnly: true}
+            - {name: buildkit-state, mountPath: /home/user/.local/share/buildkit}
+            - {name: build-config, mountPath: /build, readOnly: true}
+      initContainers:
+        - name: fetch-pinned-source
+          image: alpine/git:v2.52.0
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              set -eu
+              src=/workspace/src
+              commit=ed07b9adbd6b2dea5615afd75a8bbde5f7f5d8ad
+              mkdir -p "$src"
+              git init "$src"
+              git -C "$src" remote add origin https://github.com/kindlingai/tessera.git
+              git -C "$src" fetch --depth 1 --no-tags origin "$commit"
+              git -C "$src" checkout --detach FETCH_HEAD
+              test "$(git -C "$src" rev-parse HEAD)" = "$commit"
+              cp /config/Dockerfile.ds41 "$src/Dockerfile.ds41"
+              git -C "$src" apply /config/patience.patch
+              grep -q 'TESSERA_JOIN_PATIENCE' "$src/frontend/comm/src/lib.rs"
+              echo "staged tessera $commit + DS41 patience patch"
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: workspace, mountPath: /workspace}
+            - {name: build-src, mountPath: /config, readOnly: true}
+      volumes:
+        - name: workspace
+          emptyDir: {sizeLimit: 4Gi}
+        - name: buildkit-state
+          emptyDir: {sizeLimit: 55Gi}
+        - name: build-config
+          configMap: {name: dsv41-1214-tessera-build-src, defaultMode: 0555}
+        - name: build-src
+          configMap: {name: dsv41-1214-tessera-build-src, defaultMode: 0555}

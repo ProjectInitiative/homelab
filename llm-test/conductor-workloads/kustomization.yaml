@@ -25,3 +25,7 @@ resources:
   # NodeExpandVolume PVC errors on nodes without an established
   # relationship - remove it from the cluster via Argo prune.
   - workloads/ergo-tessera
+  # dsv41-1214-tessera STAGED: DeepSeek-V4.1-Flash-1214 pmul1x-f16 on
+  # tessera TP=4. Pull is suspended and the model/image pins are sentinels
+  # until the campfire job and lane image build complete; MW is Standby.
+  - workloads/dsv41-1214-tessera

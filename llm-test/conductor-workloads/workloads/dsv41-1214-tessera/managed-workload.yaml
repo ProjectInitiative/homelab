@@ -1,0 +1,60 @@
+# Conductor registration for the DeepSeek-V4.1-Flash-1214 tessera TP=4 lane.
+#
+# Registered STANDBY at priority 60 (below ergo-tessera at 70): it demands all
+# four DGX slots, so it can only become Resident after the current full-ring
+# lane is demoted. desiredState is RUNTIME-ONLY (operator policy 2026-11-11):
+# never set it in Git; promote with an SSA/patch during an exclusive window.
+#
+# Four members, no placement mode: rank order is the --peers order, so each
+# rank is its own 1-replica Deployment with a stable headless rendezvous
+# Service. Conductor starts workers before the head; podAntiAffinity in
+# 10-serving-tp4.yaml keeps one rank per DGX node.
+apiVersion: conductor.projectinitiative.io/v1alpha1
+kind: ManagedWorkload
+metadata:
+  name: dsv41-1214-tessera
+  namespace: llm-test
+  labels:
+    lane: dsv41-1214-tessera
+spec:
+  poolRef: dgx-spark
+  priority: 60
+  driver:
+    type: DeploymentSet
+    deploymentSet:
+      recoveryPolicy: RecreateTogether
+      startupGracePeriod: 120m
+      members:
+        - name: dsv41-1214-tessera-worker-a
+          role: worker
+          startOrder: 10
+          stopOrder: 20
+          replicas: 1
+          readyGate: ContainersRunning
+        - name: dsv41-1214-tessera-worker-b
+          role: worker
+          startOrder: 10
+          stopOrder: 20
+          replicas: 1
+          readyGate: ContainersRunning
+        - name: dsv41-1214-tessera-worker-c
+          role: worker
+          startOrder: 10
+          stopOrder: 20
+          replicas: 1
+          readyGate: ContainersRunning
+        - name: dsv41-1214-tessera-head
+          role: head
+          startOrder: 10
+          stopOrder: 20
+          replicas: 1
+          readyGate: ContainersRunning
+  qualification:
+    serviceName: dgx-spark-backend
+    path: /health
+    port: 8000
+    timeout: 90m
+  routing:
+    serviceName: dgx-spark-backend
+    selector:
+      serving.homelab.io/alias: dgx-spark

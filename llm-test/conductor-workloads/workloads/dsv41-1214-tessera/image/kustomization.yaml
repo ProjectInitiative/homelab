@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Manual, one-shot image build. NOT referenced by the lane kustomization:
+# building must never happen from a routine Argo sync, and the build competes
+# with serving for DGX CPU/RAM. Apply this directory only when a DGX node is
+# free (see ../README.md).
+
+resources:
+  - 00-image-build.yaml
+
+configMapGenerator:
+  - name: dsv41-1214-tessera-build-src
+    namespace: llm-test
+    files:
+      - Dockerfile.ds41
+      - patience.patch
+      - buildkitd.toml
