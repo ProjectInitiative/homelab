@@ -366,12 +366,14 @@ apps:
             # cap Go heap (GOMEMLIMIT) rather than raising node-level memory use.
             resources:
               requests: {memory: 2Gi}
-              limits: {memory: 8Gi}
+              limits: {memory: 12Gi}
             env:
               - name: GOMEMLIMIT
                 value: 2500MiB
               - name: GOGC
                 value: "40"
+              - name: MALLOC_ARENA_MAX
+                value: "2"
             mountOptions:
               - cache-dir=/mnt/jfs-cache
               - cache-size=550000
