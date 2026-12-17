@@ -366,17 +366,19 @@ apps:
             # cap Go heap (GOMEMLIMIT) rather than raising node-level memory use.
             resources:
               requests: {memory: 2Gi}
-              limits: {memory: 6Gi}
+              limits: {memory: 8Gi}
             env:
               - name: GOMEMLIMIT
-                value: 4500MiB
+                value: 2500MiB
+              - name: GOGC
+                value: "40"
             mountOptions:
               - cache-dir=/mnt/jfs-cache
               - cache-size=550000
-              - prefetch=2
-              - max-readahead=64M
-              - buffer-size=256M
-              - max-downloads=16
+              - prefetch=1
+              - max-readahead=16M
+              - buffer-size=128M
+              - max-downloads=8
               - cache-eviction=lru
               - cache-group=dgx-model-cache-ephemeral
               - group-listen=:13913
