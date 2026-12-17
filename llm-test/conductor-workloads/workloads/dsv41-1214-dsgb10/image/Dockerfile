@@ -32,7 +32,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 # Vision side-encoder venv (optional at runtime via VISION=1).
 RUN python3 -m venv /opt/vision-venv \
     && /opt/vision-venv/bin/pip install --no-cache-dir --default-timeout=300 --retries 5 --upgrade pip \
-    && /opt/vision-venv/bin/pip install --no-cache-dir --default-timeout=300 --retries 5 torch pillow safetensors av
+    && /opt/vision-venv/bin/pip install --no-cache-dir --default-timeout=300 --retries 5 torch numpy pillow safetensors av
 
 RUN mkdir -p /opt/dsgb10/bin /opt/dsgb10/engram /opt/dsgb10/vision /opt/dsgb10/stack4
 COPY --from=engine-builder /build/engine/server/dsgb10_rank /opt/dsgb10/bin/dsgb10_rank
