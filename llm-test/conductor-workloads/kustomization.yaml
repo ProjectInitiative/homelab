@@ -15,6 +15,7 @@ resources:
   - workloads/glm53-exlr8-k4
   - workloads/tensorfold-v14
   - workloads/tensorfold-deepseek-v41
+  - workloads/dsv41-1214-dsgb10
   - workloads/flare-glm53
   - workloads/cygnet-classifier-amd
   - workloads/cygnet-classifier-nvidia

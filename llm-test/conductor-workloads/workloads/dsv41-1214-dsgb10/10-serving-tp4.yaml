@@ -1,0 +1,488 @@
+# DeepSeek-V4.1-Flash-1214 TP=4 serving (dsgb10 engine + dsfront) on 4x DGX Sparks.
+#
+# Physical ring order: sextant (rank 0) -> chronometer (rank 1) -> octant (rank 2) -> astrolabe (rank 3) -> sextant.
+# Member Deployments omit `spec.replicas` because Conductor owns runtime scaling.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dsv41-1214-dsgb10-api
+  namespace: llm-test
+  labels: {lane: dsv41-1214-dsgb10}
+spec:
+  selector: {app: dsv41-1214-dsgb10-head}
+  ports:
+    - {name: http, port: 8000, targetPort: 8000, protocol: TCP}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dsv41-1214-dsgb10-launch
+  namespace: llm-test
+  labels: {lane: dsv41-1214-dsgb10}
+data:
+  build-fleet.py: |
+    #!/usr/bin/env python3
+    import ipaddress, json, os, pathlib, sys, time
+
+    rank = int(os.environ["RANK"])
+    cohort = os.environ["COHORT"]
+    inventory_path = pathlib.Path("/etc/dgx-spark/rdma-fabric.json")
+    fabric = json.loads(inventory_path.read_text())
+
+    # Physical ring: 0: sextant, 1: chronometer, 2: octant, 3: astrolabe
+    RING_CONTROL = {
+        0: "172.16.4.56",  # sextant
+        1: "172.16.4.55",  # chronometer
+        2: "172.16.4.57",  # octant
+        3: "172.16.4.54",  # astrolabe
+    }
+    RING_NAMES = {0: "sextant", 1: "chronometer", 2: "octant", 3: "astrolabe"}
+
+    next_ctrl = RING_CONTROL[(rank + 1) % 4]
+    prev_ctrl = RING_CONTROL[(rank + 3) % 4]
+
+    def resolve_pair(peer_ctrl):
+        links = [l for l in fabric["links"] if l["peerControlAddress"] == peer_ctrl]
+        if len(links) != 2:
+            raise SystemExit(f"rank {rank}: expected 2 links to {peer_ctrl}, got {len(links)}")
+        links.sort(key=lambda l: l["interface"])
+        devs, ips, gids = [], [], set()
+        for l in links:
+            netdev = l["interface"]
+            hcas = sorted(p.name for p in (pathlib.Path("/sys/class/net") / netdev / "device/infiniband").iterdir())
+            if len(hcas) != 1:
+                raise SystemExit(f"rank {rank}: expected 1 HCA for {netdev}, got {hcas}")
+            hca = hcas[0]
+            local_ip = ipaddress.ip_interface(l["address"]).ip
+            gid_root = pathlib.Path("/sys/class/infiniband") / hca / "ports/1"
+            matched = []
+            for gp in sorted((gid_root / "gids").iterdir(), key=lambda p: int(p.name)):
+                idx = gp.name
+                try:
+                    gtype = (gid_root / "gid_attrs/types" / idx).read_text().strip()
+                    gndev = (gid_root / "gid_attrs/ndevs" / idx).read_text().strip()
+                    gip = ipaddress.ip_address(gp.read_text().strip())
+                except (OSError, ValueError):
+                    continue
+                if gtype == "RoCE v2" and gndev == netdev and gip.ipv4_mapped == local_ip:
+                    matched.append(idx)
+            if len(matched) != 1:
+                raise SystemExit(f"rank {rank}: expected 1 RoCE v2 GID for {netdev}/{local_ip}, got {matched}")
+            devs.append(hca)
+            ips.append(str(local_ip))
+            gids.add(matched[0])
+        return devs, ips, gids
+
+    next_devs, next_ips, next_gids = resolve_pair(next_ctrl)
+    prev_devs, prev_ips, prev_gids = resolve_pair(prev_ctrl)
+    gids = next_gids | prev_gids
+    if len(gids) != 1:
+        raise SystemExit(f"rank {rank}: inconsistent RoCE v2 GID indexes {gids}")
+
+    fleet_dir = pathlib.Path(f"/models/dsv41-1214-dsgb10/fleet/{cohort}")
+    fleet_dir.mkdir(parents=True, exist_ok=True)
+    info = {
+        "rank": rank,
+        "name": RING_NAMES[rank],
+        "hostname": os.uname().nodename,
+        "next_dev0": next_devs[0], "next_dev1": next_devs[1],
+        "prev_dev0": prev_devs[0], "prev_dev1": prev_devs[1],
+        "gid_index": next(iter(gids)),
+        "next_ip0": next_ips[0], "next_ip1": next_ips[1],
+        "prev_ip0": prev_ips[0], "prev_ip1": prev_ips[1],
+    }
+    tmp = fleet_dir / f"rank-{rank}.json.tmp"
+    dst = fleet_dir / f"rank-{rank}.json"
+    tmp.write_text(json.dumps(info))
+    tmp.replace(dst)
+
+    ranks = {}
+    for _ in range(300):
+        for r in range(4):
+            p = fleet_dir / f"rank-{r}.json"
+            if r not in ranks and p.is_file():
+                try:
+                    ranks[r] = json.loads(p.read_text())
+                except Exception:
+                    pass
+        if len(ranks) == 4:
+            break
+        time.sleep(2)
+    if len(ranks) != 4:
+        raise SystemExit(f"rank {rank}: timed out waiting for 4/4 rank fabric files (got {sorted(ranks)})")
+
+    r0 = ranks[0]
+    lines = [
+        f"NEXT_DEV0={r0['next_dev0']}",
+        f"NEXT_DEV1={r0['next_dev1']}",
+        f"PREV_DEV0={r0['prev_dev0']}",
+        f"PREV_DEV1={r0['prev_dev1']}",
+        f"GID_INDEX={r0['gid_index']}",
+        "BIN_DIR=/opt/dsgb10/bin",
+        "LOG_DIR=/tmp/logs",
+        "SERVICE_DIR=/tmp/service",
+        "RING_LOCK=/tmp/ring.lock",
+    ]
+    for r in range(4):
+        ri = ranks[r]
+        lines += [
+            f"RANK{r}_NAME={ri['name']}",
+            f"RANK{r}_HOSTNAME={ri['hostname']}",
+            f"RANK{r}_NEXT_IP0={ri['next_ip0']}",
+            f"RANK{r}_NEXT_IP1={ri['next_ip1']}",
+            f"RANK{r}_PREV_IP0={ri['prev_ip0']}",
+            f"RANK{r}_PREV_IP1={ri['prev_ip1']}",
+            f"RANK{r}_WEIGHTS=/models/dsv41-1214-dsgb10/8108c1f4/weights/rank{r}.dsw",
+            f"RANK{r}_HASHMAP=/models/dsv41-1214-dsgb10/8108c1f4/engram/engram_hashmap.bin",
+            f"RANK{r}_ENGRAM=/models/dsv41-1214-dsgb10/8108c1f4/engram",
+            f"RANK{r}_ENGRAM_READ_BATCH=8",
+            f"RANK{r}_SPILL=/spill",
+        ]
+    pathlib.Path("/tmp/fleet.conf").write_text("\n".join(lines) + "\n")
+    print(f"rank {rank}: wrote /tmp/fleet.conf", flush=True)
+
+  launch-rank.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rank=${RANK:?RANK required (0-3)}
+    export COHORT=${DSGB10_COHORT:-default}
+    test -f /models/.dsv41-1214-dsgb10-prepared || { echo "prepared weights missing" >&2; exit 1; }
+
+    mkdir -p /tmp/logs /tmp/service /spill
+    python3 /launch/build-fleet.py
+
+    export DSGB10_BUDGET=1
+    export DSGB10_END_EARLY=1
+    export DSGB10_DRAFT1=5
+    export DSGB10_WIDE=64
+    export DSGB10_WIDE_COST=24,2.2,57,1.1
+    export DSGB10_HEAD4_C1=1
+    export DSGB10_CF_MLP=/opt/dsgb10/stack4/cfmlp_cml.bin
+    export DSGB10_CF_ALPHA=1.0
+    export DSGB10_CERT=1
+    export DSGB10_CERT_DELTA=8.5
+    export DSGB10_WIDE_SH=1
+    export DSGB10_WIDE_AR=2
+    export DSGB10_L2PF="d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60"
+    export DSGB10_PF_TUNE="hc,small,down=2560"
+    export DSGB10_DRAFT_MAX=7
+    export DSGB10_DRAFT_DYN=5
+    export DSGB10_DRAFT_MAXB=4
+    export DSGB10_TOP2="1.5,0.2,1.3,1.1,0.05,3.5"
+    export DSGB10_REUSE_EXACT=1
+    export DSGB10_HEADG=2
+    export DSGB10_GATE_SEP=1
+    export DSGB10_GSAMPLE=2
+    export DSGB10_GCOUPLE=0
+    export DSGB10_COPY=1
+    export DSGB10_COPY_LOG=1
+    export DSGB10_COPY_ENTER=32
+    export DSGB10_COPY_SHARED=0
+    export DSGB10_COPY_ROWS=64
+    export DSGB10_NORM_EXACT=1
+    export DSGB10_WIDE_EXACT=95
+    export DSGB10_WIDE_EXACT_MT=2
+    export DSGB10_BATCH_EXACT=1
+    export DSGB10_EXACT_SOLO=136
+    export DSGB10_COPY_SW=1
+    export DSGB10_COPY_DELTA=1
+    export SPARK_ATTIC=0
+
+    SNAP=/models/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe
+    SOCK=/tmp/dsgb10-engine.sock
+    rm -f "$SOCK"
+
+    ENGINE_CMD=(
+      dsgb10_rank
+      --rank "$rank"
+      --fleet /tmp/fleet.conf
+      --mode serve
+      --socket "$SOCK"
+      --disk-tag service
+      --keep-gib 4
+      --max-ctx 1048576
+      --slots 16
+      --big-slots 16
+      --session-margin-gib 6
+      --prefill-rows 12288
+      --ring-cap 16777216
+      --draft-head4
+      --draft-markov8
+    )
+
+    if [[ "$rank" != "0" ]]; then
+      exec "${ENGINE_CMD[@]}"
+    fi
+
+    "${ENGINE_CMD[@]}" &
+    ENG_PID=$!
+
+    /opt/vision-venv/bin/python /opt/dsgb10/vision/vision_encoder.py \
+      --ckpt "$SNAP" --port 18950 --max-images 50 --max-rows 55000 --cache-mb 1024 &
+    VIS_PID=$!
+
+    dsfront serve \
+      --listen 0.0.0.0:8000 \
+      --engine-socket "$SOCK" \
+      --admin-socket /tmp/dsgb10-admin.sock \
+      --hold-s 600 \
+      --table-file /tmp/front.table \
+      --tokenizer "$SNAP/tokenizer.json" \
+      --encoding 1214 \
+      --model-name DeepSeek-V4.1-Flash-1214 \
+      --max-tokens 262144 \
+      --table-sessions 512 \
+      --table-tokens 16777216 \
+      --vision-addr 127.0.0.1:18950 \
+      --max-image-rows 55000 \
+      --max-image-rows-in-flight 55000 \
+      --prediction &
+    FE_PID=$!
+
+    trap 'kill -TERM "$FE_PID" "$VIS_PID" "$ENG_PID" 2>/dev/null || true; wait' TERM INT
+    wait -n "$ENG_PID" "$FE_PID"
+    rc=$?
+    kill -TERM "$FE_PID" "$VIS_PID" "$ENG_PID" 2>/dev/null || true
+    wait || true
+    exit "$rc"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsv41-1214-dsgb10-head
+  namespace: llm-test
+  labels: {app: dsv41-1214-dsgb10-head, lane: dsv41-1214-dsgb10, serving.homelab.io/alias: dgx-spark}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dsv41-1214-dsgb10-head}
+  template:
+    metadata:
+      labels: {app: dsv41-1214-dsgb10-head, lane: dsv41-1214-dsgb10, serving.homelab.io/alias: dgx-spark}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      runtimeClassName: nvidia-rdma
+      hostNetwork: true
+      hostIPC: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: sextant}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {lane: dsv41-1214-dsgb10}}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: dsgb10
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          imagePullPolicy: IfNotPresent
+          command: ["/launch/launch-rank.sh"]
+          env:
+            - {name: RANK, value: "0"}
+            - {name: DSGB10_COHORT, value: "v1"}
+          ports:
+            - {name: http, containerPort: 8000, protocol: TCP}
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 300
+            periodSeconds: 30
+            failureThreshold: 6
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          resources:
+            requests: {cpu: "8", memory: 96Gi}
+            limits: {memory: 112Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            - {name: launch, mountPath: /launch, readOnly: true}
+            - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
+            - {name: spill, mountPath: /spill}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: launch
+          configMap: {name: dsv41-1214-dsgb10-launch, defaultMode: 0555}
+        - name: fabric-inventory
+          hostPath: {path: /var/lib/dgx-spark/rdma-fabric.json, type: File}
+        - name: spill
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsv41-1214-dsgb10-worker-a
+  namespace: llm-test
+  labels: {app: dsv41-1214-dsgb10-worker-a, lane: dsv41-1214-dsgb10}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dsv41-1214-dsgb10-worker-a}
+  template:
+    metadata:
+      labels: {app: dsv41-1214-dsgb10-worker-a, lane: dsv41-1214-dsgb10}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      runtimeClassName: nvidia-rdma
+      hostNetwork: true
+      hostIPC: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: chronometer}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {lane: dsv41-1214-dsgb10}}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: dsgb10
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          imagePullPolicy: IfNotPresent
+          command: ["/launch/launch-rank.sh"]
+          env:
+            - {name: RANK, value: "1"}
+            - {name: DSGB10_COHORT, value: "v1"}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          resources:
+            requests: {cpu: "8", memory: 96Gi}
+            limits: {memory: 112Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            - {name: launch, mountPath: /launch, readOnly: true}
+            - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
+            - {name: spill, mountPath: /spill}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: launch
+          configMap: {name: dsv41-1214-dsgb10-launch, defaultMode: 0555}
+        - name: fabric-inventory
+          hostPath: {path: /var/lib/dgx-spark/rdma-fabric.json, type: File}
+        - name: spill
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsv41-1214-dsgb10-worker-b
+  namespace: llm-test
+  labels: {app: dsv41-1214-dsgb10-worker-b, lane: dsv41-1214-dsgb10}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dsv41-1214-dsgb10-worker-b}
+  template:
+    metadata:
+      labels: {app: dsv41-1214-dsgb10-worker-b, lane: dsv41-1214-dsgb10}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      runtimeClassName: nvidia-rdma
+      hostNetwork: true
+      hostIPC: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: octant}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {lane: dsv41-1214-dsgb10}}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: dsgb10
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          imagePullPolicy: IfNotPresent
+          command: ["/launch/launch-rank.sh"]
+          env:
+            - {name: RANK, value: "2"}
+            - {name: DSGB10_COHORT, value: "v1"}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          resources:
+            requests: {cpu: "8", memory: 96Gi}
+            limits: {memory: 112Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            - {name: launch, mountPath: /launch, readOnly: true}
+            - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
+            - {name: spill, mountPath: /spill}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: launch
+          configMap: {name: dsv41-1214-dsgb10-launch, defaultMode: 0555}
+        - name: fabric-inventory
+          hostPath: {path: /var/lib/dgx-spark/rdma-fabric.json, type: File}
+        - name: spill
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsv41-1214-dsgb10-worker-c
+  namespace: llm-test
+  labels: {app: dsv41-1214-dsgb10-worker-c, lane: dsv41-1214-dsgb10}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dsv41-1214-dsgb10-worker-c}
+  template:
+    metadata:
+      labels: {app: dsv41-1214-dsgb10-worker-c, lane: dsv41-1214-dsgb10}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      runtimeClassName: nvidia-rdma
+      hostNetwork: true
+      hostIPC: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: astrolabe}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {lane: dsv41-1214-dsgb10}}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: dsgb10
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          imagePullPolicy: IfNotPresent
+          command: ["/launch/launch-rank.sh"]
+          env:
+            - {name: RANK, value: "3"}
+            - {name: DSGB10_COHORT, value: "v1"}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          resources:
+            requests: {cpu: "8", memory: 96Gi}
+            limits: {memory: 112Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            - {name: launch, mountPath: /launch, readOnly: true}
+            - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
+            - {name: spill, mountPath: /spill}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: launch
+          configMap: {name: dsv41-1214-dsgb10-launch, defaultMode: 0555}
+        - name: fabric-inventory
+          hostPath: {path: /var/lib/dgx-spark/rdma-fabric.json, type: File}
+        - name: spill
+          emptyDir: {}

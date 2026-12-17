@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - 00-image-build.yaml
+
+configMapGenerator:
+  - name: dsv41-1214-dsgb10-build-src
+    namespace: llm-test
+    files:
+      - Dockerfile
+      - buildkitd.toml
+    options:
+      disableNameSuffixHash: true

@@ -28,4 +28,4 @@ spec:
   storageClassName: juicefs-cache-sc
   resources:
     requests:
-      storage: 3Ti
+      storage: 5Ti
