@@ -1,0 +1,121 @@
+# One-shot native arm64 BuildKit build of the dsgb10 engine + dsfront image.
+#
+# Source: MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks @
+#   cc3154426269fea497710af7cf9ddf222212f0c3 (v1.5.1)
+#
+# NOT part of the lane kustomization. Run only when a DGX Spark node has
+# sufficient free memory (32-48 GiB):
+#
+#   kubectl apply -k llm-test/conductor-workloads/workloads/dsv41-1214-dsgb10/image
+#   kubectl -n llm-test patch job dsv41-1214-dsgb10-image-build --type=merge -p '{"spec":{"suspend":false}}'
+#   kubectl -n llm-test logs -f job/dsv41-1214-dsgb10-image-build
+#
+# Then pin the resulting digest in ../06-dsv41-1214-prepare.yaml and ../10-serving-tp4.yaml.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dsv41-1214-dsgb10-image-build
+  namespace: llm-test
+  annotations:
+    argocd.argoproj.io/hook: Skip
+  labels:
+    app: dsv41-1214-dsgb10-image-build
+    lane: dsv41-1214-dsgb10
+    purpose: image-build
+spec:
+  suspend: true
+  backoffLimit: 0
+  activeDeadlineSeconds: 10800
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      labels:
+        app: dsv41-1214-dsgb10-image-build
+        lane: dsv41-1214-dsgb10
+        purpose: image-build
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      dnsConfig:
+        nameservers: [172.16.1.1, 1.1.1.1]
+      securityContext:
+        fsGroup: 1000
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: buildkit
+          image: moby/buildkit:v0.26.2-rootless
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              set -eu
+              src=/workspace/src
+              commit=cc3154426269fea497710af7cf9ddf222212f0c3
+              test -s "$src/Dockerfile" || { echo "Dockerfile missing" >&2; exit 1; }
+              test "$(git -C "$src" rev-parse HEAD)" = "$commit"
+              image=local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64
+              echo "building $image from DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks $commit"
+              exec buildctl-daemonless.sh build \
+                --frontend dockerfile.v0 \
+                --local "context=$src" \
+                --local "dockerfile=$src" \
+                --opt filename=Dockerfile \
+                --output "type=image,name=$image,push=true,oci-mediatypes=false" \
+                --progress=plain
+          env:
+            - name: BUILDKITD_FLAGS
+              value: "--oci-worker-no-process-sandbox --config=/build/buildkitd.toml"
+          resources:
+            requests: {cpu: "8", memory: 32Gi, ephemeral-storage: 40Gi}
+            limits: {cpu: "16", memory: 48Gi, ephemeral-storage: 55Gi}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile: {type: Unconfined}
+            appArmorProfile: {type: Unconfined}
+          volumeMounts:
+            - {name: workspace, mountPath: /workspace, readOnly: true}
+            - {name: buildkit-state, mountPath: /home/user/.local/share/buildkit}
+            - {name: build-config, mountPath: /build, readOnly: true}
+      initContainers:
+        - name: fetch-pinned-source
+          image: alpine/git:v2.52.0
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              set -eu
+              src=/workspace/src
+              commit=cc3154426269fea497710af7cf9ddf222212f0c3
+              mkdir -p "$src"
+              git init "$src"
+              git -C "$src" remote add origin https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks.git
+              git -C "$src" fetch --depth 1 --no-tags origin "$commit"
+              git -C "$src" checkout --detach FETCH_HEAD
+              test "$(git -C "$src" rev-parse HEAD)" = "$commit"
+              cp /config/Dockerfile "$src/Dockerfile"
+              echo "staged DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks $commit"
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: workspace, mountPath: /workspace}
+            - {name: build-src, mountPath: /config, readOnly: true}
+      volumes:
+        - name: workspace
+          emptyDir: {sizeLimit: 4Gi}
+        - name: buildkit-state
+          emptyDir: {sizeLimit: 55Gi}
+        - name: build-config
+          configMap: {name: dsv41-1214-dsgb10-build-src, defaultMode: 0555}
+        - name: build-src
+          configMap: {name: dsv41-1214-dsgb10-build-src, defaultMode: 0555}

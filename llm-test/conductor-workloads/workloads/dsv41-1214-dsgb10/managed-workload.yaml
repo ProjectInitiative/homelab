@@ -1,0 +1,53 @@
+# Conductor registration for DeepSeek-V4.1-Flash-1214 (dsgb10 TP=4).
+# Registered STANDBY at priority 80 (above ergo-tessera at 70). desiredState is
+# RUNTIME-ONLY (never set in Git); promote via kubectl patch after image build
+# and weight preparation complete.
+apiVersion: conductor.projectinitiative.io/v1alpha1
+kind: ManagedWorkload
+metadata:
+  name: dsv41-1214-dsgb10
+  namespace: llm-test
+  labels:
+    lane: dsv41-1214-dsgb10
+spec:
+  poolRef: dgx-spark
+  priority: 80
+  driver:
+    type: DeploymentSet
+    deploymentSet:
+      recoveryPolicy: RecreateTogether
+      startupGracePeriod: 60m
+      members:
+        - name: dsv41-1214-dsgb10-worker-a
+          role: worker
+          startOrder: 10
+          stopOrder: 20
+          replicas: 1
+          readyGate: ContainersRunning
+        - name: dsv41-1214-dsgb10-worker-b
+          role: worker
+          startOrder: 10
+          stopOrder: 20
+          replicas: 1
+          readyGate: ContainersRunning
+        - name: dsv41-1214-dsgb10-worker-c
+          role: worker
+          startOrder: 10
+          stopOrder: 20
+          replicas: 1
+          readyGate: ContainersRunning
+        - name: dsv41-1214-dsgb10-head
+          role: head
+          startOrder: 10
+          stopOrder: 20
+          replicas: 1
+          readyGate: ContainersRunning
+  qualification:
+    serviceName: dgx-spark-backend
+    path: /health
+    port: 8000
+    timeout: 30m
+  routing:
+    serviceName: dgx-spark-backend
+    selector:
+      serving.homelab.io/alias: dgx-spark

@@ -1,0 +1,138 @@
+# DeepSeek-V4.1-Flash-1214 (TensorFold, 4x DGX Spark) checkpoint preload.
+# Recipe: MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks @ 15a6170f6c82e188698358e734b0d4c290e4da3d
+# Two parallel jobs: native (DERISKED=0) and DERISKED-FP8 (DERISKED=1), ~510 GB each (~1.02 TB total).
+# Target PVC: model-cache-ephemeral-v2 (4Ti RWX). Sizes gate on HF tree byte totals.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dsv41-1214-pull-v1
+  namespace: llm-test
+  labels:
+    app: dsv41-1214-pull-v1
+    lane: dsv41-1214
+    variant: native
+    purpose: model-cache-preload
+spec:
+  ttlSecondsAfterFinished: 604800
+  backoffLimit: 2147483647
+  template:
+    metadata:
+      labels:
+        app: dsv41-1214-pull-v1
+        lane: dsv41-1214
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: chronometer
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: puller
+          image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests: {cpu: "2", memory: 2Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          env:
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            # Two jobs run concurrently; 50 MB/s each = 100 MB/s aggregate (~80% of the 1G link).
+            - {name: RATE, value: "50000000"}
+            - {name: MAX_FILE_WORKERS, value: "2"}
+            - {name: MAX_REPO_WORKERS, value: "1"}
+            - {name: PROGRESS_INTERVAL, value: "30"}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - {name: RECEIPT_PATH, value: /models/.dsv41-1214-pull-v1-receipt.json}
+            - name: PULL_MODELS
+              value: deepseek-ai/DeepSeek-V4.1-Flash-1214@8108c1f477ea07125394e8be834696f6f9b13cfe
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef: {name: huggingface, key: HF_TOKEN, optional: true}
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              snap=/models/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe
+              marker=/models/.dsv41-1214-pull-v1-complete
+              rm -f "$marker"
+              python3 /opt/puller/puller.py
+              bytes=$(find -L "$snap" -type f -not -name '*.part' -printf '%s\n' | awk '{t+=$1} END {printf "%.0f", t}')
+              echo "gate: $bytes / 510311319797"
+              [ "$bytes" = "510311319797" ] || { echo "GATE FAIL: size mismatch" >&2; exit 1; }
+              find "$snap" -name '*.part' | grep -q . && { echo "GATE FAIL: .part files" >&2; exit 1; }
+              echo "{\"repo\":\"deepseek-ai/DeepSeek-V4.1-Flash-1214\",\"rev\":\"8108c1f477ea07125394e8be834696f6f9b13cfe\",\"bytes\":$bytes,\"date\":\"$(date -u +%FT%TZ)\"}" > "$marker"
+              echo "pull complete"
+          volumeMounts:
+            - {name: models, mountPath: /models}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: model-cache-ephemeral-v2
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dsv41-1214-derisked-pull-v1
+  namespace: llm-test
+  labels:
+    app: dsv41-1214-derisked-pull-v1
+    lane: dsv41-1214
+    variant: derisked
+    purpose: model-cache-preload
+spec:
+  ttlSecondsAfterFinished: 604800
+  backoffLimit: 2147483647
+  template:
+    metadata:
+      labels:
+        app: dsv41-1214-derisked-pull-v1
+        lane: dsv41-1214
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: chronometer
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: puller
+          image: registry.taildeab2.ts.net/homelab/model-cache-puller:v7@sha256:fedbacb21b9469e23aba9d847b78cfe6378337ce58ff9a8ffa3a96e7fd9f7708
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests: {cpu: "2", memory: 2Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          env:
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            # Two jobs run concurrently; 50 MB/s each = 100 MB/s aggregate (~80% of the 1G link).
+            - {name: RATE, value: "50000000"}
+            - {name: MAX_FILE_WORKERS, value: "2"}
+            - {name: MAX_REPO_WORKERS, value: "1"}
+            - {name: PROGRESS_INTERVAL, value: "30"}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - {name: RECEIPT_PATH, value: /models/.dsv41-1214-derisked-pull-v1-receipt.json}
+            - name: PULL_MODELS
+              value: Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8@aa4197369d1c97db667bf5ae2f0cdd40b8489311
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef: {name: huggingface, key: HF_TOKEN, optional: true}
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              snap=/models/.cache/huggingface/hub/models--Blackfrost-Research--DeepSeek-V4.1-Flash-1214-DERISKED-FP8/snapshots/aa4197369d1c97db667bf5ae2f0cdd40b8489311
+              marker=/models/.dsv41-1214-derisked-pull-v1-complete
+              rm -f "$marker"
+              python3 /opt/puller/puller.py
+              bytes=$(find -L "$snap" -type f -not -name '*.part' -printf '%s\n' | awk '{t+=$1} END {printf "%.0f", t}')
+              echo "gate: $bytes / 510317426590"
+              [ "$bytes" = "510317426590" ] || { echo "GATE FAIL: size mismatch" >&2; exit 1; }
+              find "$snap" -name '*.part' | grep -q . && { echo "GATE FAIL: .part files" >&2; exit 1; }
+              echo "{\"repo\":\"Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8\",\"rev\":\"aa4197369d1c97db667bf5ae2f0cdd40b8489311\",\"bytes\":$bytes,\"date\":\"$(date -u +%FT%TZ)\"}" > "$marker"
+              echo "pull complete"
+          volumeMounts:
+            - {name: models, mountPath: /models}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: model-cache-ephemeral-v2

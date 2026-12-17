@@ -1,0 +1,110 @@
+# GPU-assisted weight & Engram preparation for DeepSeek-V4.1-Flash-1214 (dsgb10 TP=4).
+# Suspended deliberately in Git: dsw_convert tiles weights on the GPU and
+# reads/writes ~510 GB on model-cache-ephemeral-v2. Run only during an exclusive
+# window (after image build and after ergo-tessera is demoted).
+#
+#   kubectl -n llm-test patch job dsv41-1214-dsgb10-prepare-v1 --type=merge -p '{"spec":{"suspend":false}}'
+#   kubectl -n llm-test logs -f job/dsv41-1214-dsgb10-prepare-v1
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dsv41-1214-dsgb10-prepare-v1
+  namespace: llm-test
+  labels:
+    app: dsv41-1214-dsgb10-prepare
+    lane: dsv41-1214-dsgb10
+spec:
+  suspend: true
+  backoffLimit: 0
+  activeDeadlineSeconds: 21600
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      labels:
+        app: dsv41-1214-dsgb10-prepare
+        lane: dsv41-1214-dsgb10
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      runtimeClassName: nvidia-rdma
+      nodeSelector:
+        gpu: dgx-spark
+        gpu-vendor: nvidia
+        kubernetes.io/hostname: chronometer
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: prepare
+          # Pin the pushed digest after running image/00-image-build.yaml.
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              test -f /models/.dsv41-1214-pull-v1-complete || { echo "raw 8108c1f4 pull receipt missing" >&2; exit 1; }
+              REV=8108c1f477ea07125394e8be834696f6f9b13cfe
+              SNAP=/models/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/$REV
+              OUT=/models/dsv41-1214-dsgb10/8108c1f4
+              WDIR="$OUT/weights"
+              EDIR="$OUT/engram"
+              MARKER=/models/.dsv41-1214-dsgb10-prepared
+              rm -f "$MARKER"
+              mkdir -p "$WDIR" "$EDIR"
+
+              echo "[prepare] planning tensor split and building engram_hashmap.bin ..."
+              if [[ ! -s "$EDIR/engram_hashmap.bin" ]]; then
+                dsw_convert --ckpt "$SNAP" --rank 0 --plan
+                python3 /opt/dsgb10/engram/make_hashmap_stdlib.py "$SNAP" "$EDIR/engram_hashmap.bin.tmp"
+                mv -f "$EDIR/engram_hashmap.bin.tmp" "$EDIR/engram_hashmap.bin"
+              fi
+
+              copy_to_models() {
+                local src="$1" dst="$2"
+                for attempt in 1 2 3; do
+                  rm -f "${dst}.tmp"
+                  if dd if="$src" of="${dst}.tmp" bs=16M conv=fsync status=none && mv -f "${dst}.tmp" "$dst"; then
+                    return 0
+                  fi
+                  echo "[prepare] copy retry $attempt for $dst" >&2
+                  sleep 10
+                done
+                return 1
+              }
+
+              for r in 0 1 2 3; do
+                if [[ -s "$WDIR/rank${r}.dsw" && -s "$EDIR/engram-l1-r${r}of4.bin" && -s "$EDIR/engram-l14-r${r}of4.bin" ]]; then
+                  echo "[prepare] --- rank $r already complete on /models, skipping ---"
+                  continue
+                fi
+                echo "[prepare] --- rank $r ---"
+                local_dsw="/staging/rank${r}.dsw"
+                rm -f "$local_dsw"
+                dsw_convert --ckpt "$SNAP" --rank "$r" --out "$local_dsw"
+                dsw_verify --ckpt "$SNAP" --file "$local_dsw" --threads 4
+                dsw_load "$local_dsw" --verify-crc --rank "$r"
+                copy_to_models "$local_dsw" "$WDIR/rank${r}.dsw"
+                rm -f "$local_dsw"
+                engram_pack "$SNAP" /staging "$r"
+                copy_to_models "/staging/engram-l1-r${r}of4.bin" "$EDIR/engram-l1-r${r}of4.bin"
+                rm -f "/staging/engram-l1-r${r}of4.bin"
+                copy_to_models "/staging/engram-l14-r${r}of4.bin" "$EDIR/engram-l14-r${r}of4.bin"
+                rm -f "/staging/engram-l14-r${r}of4.bin"
+              done
+
+              printf '{"revision":"%s","repo":"deepseek-ai/DeepSeek-V4.1-Flash-1214","date":"%s"}\n' \
+                "$REV" "$(date -u +%FT%TZ)" > "$MARKER"
+              echo "[prepare] complete"
+          resources:
+            requests: {cpu: "8", memory: 32Gi, ephemeral-storage: 120Gi}
+            limits: {cpu: "16", memory: 64Gi, ephemeral-storage: 180Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            - {name: staging, mountPath: /staging}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: model-cache-ephemeral-v2
+        - name: staging
+          emptyDir: {sizeLimit: 180Gi}
