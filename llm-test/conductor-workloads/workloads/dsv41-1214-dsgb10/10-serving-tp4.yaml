@@ -112,13 +112,13 @@ data:
     if len(ranks) != 4:
         raise SystemExit(f"rank {rank}: timed out waiting for 4/4 rank fabric files (got {sorted(ranks)})")
 
-    r0 = ranks[0]
+    me = ranks[rank]
     lines = [
-        f"NEXT_DEV0={r0['next_dev0']}",
-        f"NEXT_DEV1={r0['next_dev1']}",
-        f"PREV_DEV0={r0['prev_dev0']}",
-        f"PREV_DEV1={r0['prev_dev1']}",
-        f"GID_INDEX={r0['gid_index']}",
+        f"NEXT_DEV0={me['next_dev0']}",
+        f"NEXT_DEV1={me['next_dev1']}",
+        f"PREV_DEV0={me['prev_dev0']}",
+        f"PREV_DEV1={me['prev_dev1']}",
+        f"GID_INDEX={me['gid_index']}",
         "BIN_DIR=/opt/dsgb10/bin",
         "LOG_DIR=/tmp/logs",
         "SERVICE_DIR=/tmp/service",
@@ -223,7 +223,8 @@ data:
     VIS_PID=$!
 
     dsfront serve \
-      --listen 0.0.0.0:8000 \
+      --listen 127.0.0.1:8000 \
+      --listen "${HOST_IP:?HOST_IP required}:8000" \
       --engine-socket "$SOCK" \
       --admin-socket /tmp/dsgb10-admin.sock \
       --hold-s 600 \
@@ -284,6 +285,9 @@ spec:
           env:
             - {name: RANK, value: "0"}
             - {name: DSGB10_COHORT, value: "v1"}
+            - name: HOST_IP
+              valueFrom:
+                fieldRef: {fieldPath: status.hostIP}
           ports:
             - {name: http, containerPort: 8000, protocol: TCP}
           readinessProbe:
@@ -299,8 +303,8 @@ spec:
           securityContext:
             capabilities: {add: [IPC_LOCK]}
           resources:
-            requests: {cpu: "8", memory: 96Gi}
-            limits: {memory: 112Gi}
+            requests: {cpu: "8", memory: 16Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+            limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models}
             - {name: launch, mountPath: /launch, readOnly: true}
@@ -356,8 +360,8 @@ spec:
           securityContext:
             capabilities: {add: [IPC_LOCK]}
           resources:
-            requests: {cpu: "8", memory: 96Gi}
-            limits: {memory: 112Gi}
+            requests: {cpu: "8", memory: 16Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+            limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models}
             - {name: launch, mountPath: /launch, readOnly: true}
@@ -413,8 +417,8 @@ spec:
           securityContext:
             capabilities: {add: [IPC_LOCK]}
           resources:
-            requests: {cpu: "8", memory: 96Gi}
-            limits: {memory: 112Gi}
+            requests: {cpu: "8", memory: 16Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+            limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models}
             - {name: launch, mountPath: /launch, readOnly: true}
@@ -470,8 +474,8 @@ spec:
           securityContext:
             capabilities: {add: [IPC_LOCK]}
           resources:
-            requests: {cpu: "8", memory: 96Gi}
-            limits: {memory: 112Gi}
+            requests: {cpu: "8", memory: 16Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+            limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models}
             - {name: launch, mountPath: /launch, readOnly: true}
