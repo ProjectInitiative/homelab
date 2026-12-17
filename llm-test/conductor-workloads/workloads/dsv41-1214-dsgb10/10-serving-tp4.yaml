@@ -219,7 +219,7 @@ data:
     ENG_PID=$!
 
     /opt/vision-venv/bin/python /opt/dsgb10/vision/vision_encoder.py \
-      --ckpt "$SNAP" --port 18950 --max-images 50 --max-rows 55000 --cache-mb 1024 &
+      --model "$SNAP" --port 18950 --max-images 50 --max-rows 55000 --cache-mb 1024 &
     VIS_PID=$!
 
     dsfront serve \
