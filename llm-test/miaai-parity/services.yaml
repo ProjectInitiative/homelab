@@ -13,8 +13,8 @@ data:
       # Tessera head through its ClusterIP Service.
       - model_name: dgx-spark
         litellm_params:
-          # Amazon-Ergo 2.5-bit weights, TP=4, 512K context, NVFP4 KV.
-          model: openai/Amazon-Ergo
+          # DeepSeek-V4.1-Flash-1214 (dsgb10), TP=4, 1M context.
+          model: openai/deepseek-v4.1-flash
           api_base: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1
           api_key: sk-local
         model_info:
@@ -33,7 +33,7 @@ data:
       # policy per request and keep a fallback if the gate breaks.
       - model_name: dgx-spark-gated
         litellm_params:
-          model: openai/Amazon-Ergo
+          model: openai/deepseek-v4.1-flash
           api_base: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1
           api_key: sk-local
         model_info:
@@ -1389,8 +1389,8 @@ data:
     model_list:
       - model_name: dgx-spark
         litellm_params:
-          # Amazon-Ergo 2.5-bit weights, TP=4, 512K context, NVFP4 KV.
-          model: openai/Amazon-Ergo
+          # DeepSeek-V4.1-Flash-1214 (dsgb10), TP=4, 1M context.
+          model: openai/deepseek-v4.1-flash
           api_base: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1
           api_key: sk-local
         model_info:
