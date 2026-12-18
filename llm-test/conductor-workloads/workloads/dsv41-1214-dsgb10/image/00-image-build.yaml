@@ -1,7 +1,7 @@
 # One-shot native arm64 BuildKit build of the dsgb10 engine + dsfront image.
 #
 # Source: MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks @
-#   cc3154426269fea497710af7cf9ddf222212f0c3 (v1.5.1)
+#   b338f887fa36a5d562d135f04c4b956a63e9d636 (v1.6)
 #
 # NOT part of the lane kustomization. Run only when a DGX Spark node has
 # sufficient free memory (32-48 GiB):
@@ -54,10 +54,10 @@ spec:
             - |
               set -eu
               src=/workspace/src
-              commit=cc3154426269fea497710af7cf9ddf222212f0c3
+              commit=b338f887fa36a5d562d135f04c4b956a63e9d636
               test -s "$src/Dockerfile" || { echo "Dockerfile missing" >&2; exit 1; }
               test "$(git -C "$src" rev-parse HEAD)" = "$commit"
-              image=local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64
+              image=local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:b338f88-arm64
               echo "building $image from DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks $commit"
               exec buildctl-daemonless.sh build \
                 --frontend dockerfile.v0 \
@@ -90,7 +90,7 @@ spec:
             - |
               set -eu
               src=/workspace/src
-              commit=cc3154426269fea497710af7cf9ddf222212f0c3
+              commit=b338f887fa36a5d562d135f04c4b956a63e9d636
               mkdir -p "$src"
               git init "$src"
               git -C "$src" remote add origin https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks.git
