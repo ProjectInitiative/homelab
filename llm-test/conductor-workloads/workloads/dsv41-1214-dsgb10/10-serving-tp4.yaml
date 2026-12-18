@@ -204,7 +204,7 @@ data:
       --max-ctx 1048576
       --slots 16
       --big-slots 16
-      --session-margin-gib 6
+      --session-margin-gib 4
       --prefill-rows 12288
       --ring-cap 16777216
       --draft-head4
@@ -277,6 +277,36 @@ spec:
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector: {matchLabels: {lane: dsv41-1214-dsgb10}}
               topologyKey: kubernetes.io/hostname
+      # GB10 unified memory: cudaMemGetInfo() only counts uncached free pages
+      # (ignoring reclaimable page cache), so drop host page caches before
+      # dsgb10_rank sizes its session store.
+      initContainers:
+        - name: reclaim-vm-cache
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${DSGB10_MIN_AVAIL_GIB:-110} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                free_before=$(awk '/^MemFree:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB MemFree=${free_before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                free_after=$(awk '/^MemFree:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB MemFree=${free_after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: DSGB10_MIN_AVAIL_GIB, value: "110"}
+          securityContext: {privileged: true}
       containers:
         - name: dsgb10
           image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
@@ -349,6 +379,36 @@ spec:
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector: {matchLabels: {lane: dsv41-1214-dsgb10}}
               topologyKey: kubernetes.io/hostname
+      # GB10 unified memory: cudaMemGetInfo() only counts uncached free pages
+      # (ignoring reclaimable page cache), so drop host page caches before
+      # dsgb10_rank sizes its session store.
+      initContainers:
+        - name: reclaim-vm-cache
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${DSGB10_MIN_AVAIL_GIB:-110} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                free_before=$(awk '/^MemFree:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB MemFree=${free_before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                free_after=$(awk '/^MemFree:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB MemFree=${free_after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: DSGB10_MIN_AVAIL_GIB, value: "110"}
+          securityContext: {privileged: true}
       containers:
         - name: dsgb10
           image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
@@ -406,6 +466,36 @@ spec:
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector: {matchLabels: {lane: dsv41-1214-dsgb10}}
               topologyKey: kubernetes.io/hostname
+      # GB10 unified memory: cudaMemGetInfo() only counts uncached free pages
+      # (ignoring reclaimable page cache), so drop host page caches before
+      # dsgb10_rank sizes its session store.
+      initContainers:
+        - name: reclaim-vm-cache
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${DSGB10_MIN_AVAIL_GIB:-110} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                free_before=$(awk '/^MemFree:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB MemFree=${free_before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                free_after=$(awk '/^MemFree:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB MemFree=${free_after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: DSGB10_MIN_AVAIL_GIB, value: "110"}
+          securityContext: {privileged: true}
       containers:
         - name: dsgb10
           image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
@@ -463,6 +553,36 @@ spec:
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector: {matchLabels: {lane: dsv41-1214-dsgb10}}
               topologyKey: kubernetes.io/hostname
+      # GB10 unified memory: cudaMemGetInfo() only counts uncached free pages
+      # (ignoring reclaimable page cache), so drop host page caches before
+      # dsgb10_rank sizes its session store.
+      initContainers:
+        - name: reclaim-vm-cache
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${DSGB10_MIN_AVAIL_GIB:-110} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                free_before=$(awk '/^MemFree:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB MemFree=${free_before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                free_after=$(awk '/^MemFree:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB MemFree=${free_after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: DSGB10_MIN_AVAIL_GIB, value: "110"}
+          securityContext: {privileged: true}
       containers:
         - name: dsgb10
           image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
