@@ -282,7 +282,7 @@ spec:
       # dsgb10_rank sizes its session store.
       initContainers:
         - name: stage-engram
-          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64-v2@sha256:ecdc20cc7e0d60d4ffb293cf574b121bcba360a22f03531e52135188c2287d62
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -305,7 +305,7 @@ spec:
             - {name: models, mountPath: /models, readOnly: true}
             - {name: spill, mountPath: /spill}
         - name: reclaim-vm-cache
-          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64-v2@sha256:ecdc20cc7e0d60d4ffb293cf574b121bcba360a22f03531e52135188c2287d62
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -332,7 +332,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: dsgb10
-          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64-v2@sha256:ecdc20cc7e0d60d4ffb293cf574b121bcba360a22f03531e52135188c2287d62
           imagePullPolicy: IfNotPresent
           command: ["/launch/launch-rank.sh"]
           env:
@@ -407,7 +407,7 @@ spec:
       # dsgb10_rank sizes its session store.
       initContainers:
         - name: stage-engram
-          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64-v2@sha256:ecdc20cc7e0d60d4ffb293cf574b121bcba360a22f03531e52135188c2287d62
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -430,7 +430,7 @@ spec:
             - {name: models, mountPath: /models, readOnly: true}
             - {name: spill, mountPath: /spill}
         - name: reclaim-vm-cache
-          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64-v2@sha256:ecdc20cc7e0d60d4ffb293cf574b121bcba360a22f03531e52135188c2287d62
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -457,7 +457,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: dsgb10
-          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64-v2@sha256:ecdc20cc7e0d60d4ffb293cf574b121bcba360a22f03531e52135188c2287d62
           imagePullPolicy: IfNotPresent
           command: ["/launch/launch-rank.sh"]
           env:
@@ -517,7 +517,7 @@ spec:
       # dsgb10_rank sizes its session store.
       initContainers:
         - name: stage-engram
-          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64-v2@sha256:ecdc20cc7e0d60d4ffb293cf574b121bcba360a22f03531e52135188c2287d62
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -540,7 +540,7 @@ spec:
             - {name: models, mountPath: /models, readOnly: true}
             - {name: spill, mountPath: /spill}
         - name: reclaim-vm-cache
-          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64-v2@sha256:ecdc20cc7e0d60d4ffb293cf574b121bcba360a22f03531e52135188c2287d62
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -567,7 +567,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: dsgb10
-          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64-v2@sha256:ecdc20cc7e0d60d4ffb293cf574b121bcba360a22f03531e52135188c2287d62
           imagePullPolicy: IfNotPresent
           command: ["/launch/launch-rank.sh"]
           env:
@@ -627,7 +627,7 @@ spec:
       # dsgb10_rank sizes its session store.
       initContainers:
         - name: stage-engram
-          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64-v2@sha256:ecdc20cc7e0d60d4ffb293cf574b121bcba360a22f03531e52135188c2287d62
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -650,7 +650,7 @@ spec:
             - {name: models, mountPath: /models, readOnly: true}
             - {name: spill, mountPath: /spill}
         - name: reclaim-vm-cache
-          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64-v2@sha256:ecdc20cc7e0d60d4ffb293cf574b121bcba360a22f03531e52135188c2287d62
           command: ["/bin/bash", "-ec"]
           args:
             - |
@@ -677,7 +677,7 @@ spec:
           securityContext: {privileged: true}
       containers:
         - name: dsgb10
-          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64-v2@sha256:ecdc20cc7e0d60d4ffb293cf574b121bcba360a22f03531e52135188c2287d62
           imagePullPolicy: IfNotPresent
           command: ["/launch/launch-rank.sh"]
           env:
