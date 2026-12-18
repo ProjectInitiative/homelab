@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash-1214 (dsgb10 custom engine, TP=4)
 
-Kubernetes/Conductor bundle for [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) at `cc3154426269fea497710af7cf9ddf222212f0c3` (v1.5.1) serving `deepseek-ai/DeepSeek-V4.1-Flash-1214` (`8108c1f477ea07125394e8be834696f6f9b13cfe`).
+Kubernetes/Conductor bundle for [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) at `b338f887fa36a5d562d135f04c4b956a63e9d636` (v1.6) serving `deepseek-ai/DeepSeek-V4.1-Flash-1214` (`8108c1f477ea07125394e8be834696f6f9b13cfe`).
 
 ## Runbook
 

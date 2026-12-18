@@ -164,7 +164,7 @@ data:
     export DSGB10_CERT_DELTA=8.5
     export DSGB10_WIDE_SH=1
     export DSGB10_WIDE_AR=2
-    export DSGB10_L2PF="d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60"
+    export DSGB10_L2PF="d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
     export DSGB10_PF_TUNE="hc,small,down=2560"
     export DSGB10_DRAFT_MAX=7
     export DSGB10_DRAFT_DYN=5
