@@ -13,9 +13,11 @@ data:
       # Tessera head through its ClusterIP Service.
       - model_name: dgx-spark
         litellm_params:
-          # Amazon-Ergo 2.5-bit weights, TP=4, 512K context, NVFP4 KV.
-          model: openai/Amazon-Ergo
-          api_base: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1
+          # Routed through local model-shim sidecar (127.0.0.1:8001), which
+          # auto-discovers the active resident head's /v1/models ID from
+          # dgx-spark-backend so Conductor swaps require zero config merges.
+          model: openai/dgx-spark
+          api_base: http://127.0.0.1:8001/v1
           api_key: sk-local
         model_info:
           max_input_tokens: 512000
@@ -33,8 +35,8 @@ data:
       # policy per request and keep a fallback if the gate breaks.
       - model_name: dgx-spark-gated
         litellm_params:
-          model: openai/Amazon-Ergo
-          api_base: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1
+          model: openai/dgx-spark
+          api_base: http://127.0.0.1:8001/v1
           api_key: sk-local
         model_info:
           max_input_tokens: 512000
@@ -1087,6 +1089,173 @@ spec:
     requests:
       storage: 1Mi
 ---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dgx-spark-model-shim
+  namespace: llm-test
+data:
+  shim.py: |
+    import http.client
+    import http.server
+    import json
+    import os
+    import threading
+    import time
+
+    UPSTREAM_HOST = os.environ.get(
+        "UPSTREAM_HOST", "dgx-spark-backend.llm-test.svc.cluster.local"
+    )
+    UPSTREAM_PORT = int(os.environ.get("UPSTREAM_PORT", "8000"))
+    LISTEN_HOST = os.environ.get("LISTEN_HOST", "127.0.0.1")
+    LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8001"))
+    CACHE_TTL = float(os.environ.get("MODEL_CACHE_TTL", "5.0"))
+
+    _lock = threading.Lock()
+    _cached_model = None
+    _cached_at = 0.0
+
+    def fetch_upstream_model(force=False):
+        global _cached_model, _cached_at
+        now = time.monotonic()
+        with _lock:
+            if not force and _cached_model and (now - _cached_at) < CACHE_TTL:
+                return _cached_model
+        conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=5)
+        try:
+            conn.request("GET", "/v1/models")
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status == 200:
+                data = json.loads(raw)
+                items = data.get("data") or []
+                if items and isinstance(items[0], dict) and items[0].get("id"):
+                    model_id = items[0]["id"]
+                    with _lock:
+                        _cached_model = model_id
+                        _cached_at = time.monotonic()
+                    return model_id
+        finally:
+            conn.close()
+        with _lock:
+            return _cached_model
+
+    HOP_BY_HOP = {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+    }
+
+    class ShimHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _handle(self):
+            if self.path == "/shim-health":
+                body = b"ok\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length > 0 else b""
+            ctype = self.headers.get("Content-Type", "")
+            payload = None
+            if body and "application/json" in ctype:
+                try:
+                    parsed = json.loads(body)
+                    if isinstance(parsed, dict) and "model" in parsed:
+                        payload = parsed
+                except Exception:
+                    payload = None
+
+            fwd_headers = {
+                k: v for k, v in self.headers.items()
+                if k.lower() not in HOP_BY_HOP and k.lower() not in ("host", "content-length")
+            }
+
+            def do_forward(force_refresh=False):
+                send_body = body
+                if payload is not None:
+                    model_id = fetch_upstream_model(force=force_refresh)
+                    if model_id:
+                        req_obj = dict(payload)
+                        req_obj["model"] = model_id
+                        send_body = json.dumps(req_obj).encode("utf-8")
+                hdrs = dict(fwd_headers)
+                if send_body:
+                    hdrs["Content-Length"] = str(len(send_body))
+                conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=600)
+                conn.request(self.command, self.path, body=send_body if send_body else None, headers=hdrs)
+                return conn, conn.getresponse()
+
+            conn = None
+            try:
+                conn, resp = do_forward(force_refresh=False)
+                if payload is not None and resp.status in (400, 404):
+                    old_model = fetch_upstream_model(force=False)
+                    new_model = fetch_upstream_model(force=True)
+                    if new_model and new_model != old_model:
+                        resp.read()
+                        conn.close()
+                        conn, resp = do_forward(force_refresh=True)
+
+                self.send_response(resp.status, resp.reason)
+                has_cl = False
+                for k, v in resp.getheaders():
+                    kl = k.lower()
+                    if kl in HOP_BY_HOP:
+                        continue
+                    if kl == "content-length":
+                        has_cl = True
+                    self.send_header(k, v)
+                if not has_cl:
+                    self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+
+                while True:
+                    chunk = resp.read1(8192)
+                    if not chunk:
+                        break
+                    if has_cl:
+                        self.wfile.write(chunk)
+                    else:
+                        self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                    self.wfile.flush()
+                if not has_cl:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+            except Exception as e:
+                err = json.dumps({"error": {"message": f"model-shim upstream error: {e}", "type": "proxy_error"}}).encode("utf-8")
+                self.send_response(502)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+            finally:
+                if conn is not None:
+                    conn.close()
+
+        do_GET = _handle
+        do_POST = _handle
+        do_PUT = _handle
+        do_DELETE = _handle
+        do_OPTIONS = _handle
+
+    if __name__ == "__main__":
+        srv = http.server.ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), ShimHandler)
+        srv.serve_forever()
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -1243,6 +1412,26 @@ spec:
             - name: gate-code
               mountPath: /app/custom_guardrail
               readOnly: true
+        - name: model-shim
+          image: ghcr.io/berriai/litellm@sha256:87f34979b9f8cb274fac90ca8a4fdda07d8480de22755562a26adeb95ce20d02
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["python3", "/app/shim/shim.py"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: model-shim
+              mountPath: /app/shim
+              readOnly: true
         - name: alloy
           image: grafana/alloy:v1.4.2
           imagePullPolicy: IfNotPresent
@@ -1286,6 +1475,9 @@ spec:
             name: ai-proxy-alloy-config
         - name: alloy-storage
           emptyDir: {}
+        - name: model-shim
+          configMap:
+            name: dgx-spark-model-shim
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -1389,9 +1581,11 @@ data:
     model_list:
       - model_name: dgx-spark
         litellm_params:
-          # Amazon-Ergo 2.5-bit weights, TP=4, 512K context, NVFP4 KV.
-          model: openai/Amazon-Ergo
-          api_base: http://dgx-spark-backend.llm-test.svc.cluster.local:8000/v1
+          # Routed through local model-shim sidecar (127.0.0.1:8001), which
+          # auto-discovers the active resident head's /v1/models ID from
+          # dgx-spark-backend so Conductor swaps require zero config merges.
+          model: openai/dgx-spark
+          api_base: http://127.0.0.1:8001/v1
           api_key: sk-local
         model_info:
           max_input_tokens: 512000
@@ -1542,6 +1736,26 @@ spec:
             - name: gate-code
               mountPath: /app/custom_guardrail
               readOnly: true
+        - name: model-shim
+          image: ghcr.io/berriai/litellm@sha256:87f34979b9f8cb274fac90ca8a4fdda07d8480de22755562a26adeb95ce20d02
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["python3", "/app/shim/shim.py"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: model-shim
+              mountPath: /app/shim
+              readOnly: true
         - name: alloy
           image: grafana/alloy:v1.4.2
           imagePullPolicy: IfNotPresent
@@ -1582,6 +1796,9 @@ spec:
             name: ai-proxy-alloy-config
         - name: alloy-storage
           emptyDir: {}
+        - name: model-shim
+          configMap:
+            name: dgx-spark-model-shim
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
