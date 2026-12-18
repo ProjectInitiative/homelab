@@ -134,8 +134,8 @@ data:
             f"RANK{r}_PREV_IP0={ri['prev_ip0']}",
             f"RANK{r}_PREV_IP1={ri['prev_ip1']}",
             f"RANK{r}_WEIGHTS=/models/dsv41-1214-dsgb10/8108c1f4/weights/rank{r}.dsw",
-            f"RANK{r}_HASHMAP=/models/dsv41-1214-dsgb10/8108c1f4/engram/engram_hashmap.bin",
-            f"RANK{r}_ENGRAM=/models/dsv41-1214-dsgb10/8108c1f4/engram",
+            f"RANK{r}_HASHMAP=/spill/engram/engram_hashmap.bin",
+            f"RANK{r}_ENGRAM=/spill/engram",
             f"RANK{r}_ENGRAM_READ_BATCH=8",
             f"RANK{r}_SPILL=/spill",
         ]
@@ -281,6 +281,29 @@ spec:
       # (ignoring reclaimable page cache), so drop host page caches before
       # dsgb10_rank sizes its session store.
       initContainers:
+        - name: stage-engram
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              case "$(hostname)" in
+                sextant) r=0 ;;
+                chronometer) r=1 ;;
+                octant) r=2 ;;
+                astrolabe) r=3 ;;
+                *) echo "unknown host $(hostname)" >&2; exit 1 ;;
+              esac
+              src=/models/dsv41-1214-dsgb10/8108c1f4/engram
+              dst=/spill/engram
+              mkdir -p "$dst"
+              for f in engram_hashmap.bin "engram-l1-r${r}of4.bin" "engram-l14-r${r}of4.bin"; do
+                cp -f "$src/$f" "$dst/$f"
+              done
+              ls -lh "$dst"
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: spill, mountPath: /spill}
         - name: reclaim-vm-cache
           image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
           command: ["/bin/bash", "-ec"]
@@ -383,6 +406,29 @@ spec:
       # (ignoring reclaimable page cache), so drop host page caches before
       # dsgb10_rank sizes its session store.
       initContainers:
+        - name: stage-engram
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              case "$(hostname)" in
+                sextant) r=0 ;;
+                chronometer) r=1 ;;
+                octant) r=2 ;;
+                astrolabe) r=3 ;;
+                *) echo "unknown host $(hostname)" >&2; exit 1 ;;
+              esac
+              src=/models/dsv41-1214-dsgb10/8108c1f4/engram
+              dst=/spill/engram
+              mkdir -p "$dst"
+              for f in engram_hashmap.bin "engram-l1-r${r}of4.bin" "engram-l14-r${r}of4.bin"; do
+                cp -f "$src/$f" "$dst/$f"
+              done
+              ls -lh "$dst"
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: spill, mountPath: /spill}
         - name: reclaim-vm-cache
           image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
           command: ["/bin/bash", "-ec"]
@@ -470,6 +516,29 @@ spec:
       # (ignoring reclaimable page cache), so drop host page caches before
       # dsgb10_rank sizes its session store.
       initContainers:
+        - name: stage-engram
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              case "$(hostname)" in
+                sextant) r=0 ;;
+                chronometer) r=1 ;;
+                octant) r=2 ;;
+                astrolabe) r=3 ;;
+                *) echo "unknown host $(hostname)" >&2; exit 1 ;;
+              esac
+              src=/models/dsv41-1214-dsgb10/8108c1f4/engram
+              dst=/spill/engram
+              mkdir -p "$dst"
+              for f in engram_hashmap.bin "engram-l1-r${r}of4.bin" "engram-l14-r${r}of4.bin"; do
+                cp -f "$src/$f" "$dst/$f"
+              done
+              ls -lh "$dst"
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: spill, mountPath: /spill}
         - name: reclaim-vm-cache
           image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
           command: ["/bin/bash", "-ec"]
@@ -557,6 +626,29 @@ spec:
       # (ignoring reclaimable page cache), so drop host page caches before
       # dsgb10_rank sizes its session store.
       initContainers:
+        - name: stage-engram
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              case "$(hostname)" in
+                sextant) r=0 ;;
+                chronometer) r=1 ;;
+                octant) r=2 ;;
+                astrolabe) r=3 ;;
+                *) echo "unknown host $(hostname)" >&2; exit 1 ;;
+              esac
+              src=/models/dsv41-1214-dsgb10/8108c1f4/engram
+              dst=/spill/engram
+              mkdir -p "$dst"
+              for f in engram_hashmap.bin "engram-l1-r${r}of4.bin" "engram-l14-r${r}of4.bin"; do
+                cp -f "$src/$f" "$dst/$f"
+              done
+              ls -lh "$dst"
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: spill, mountPath: /spill}
         - name: reclaim-vm-cache
           image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
           command: ["/bin/bash", "-ec"]
