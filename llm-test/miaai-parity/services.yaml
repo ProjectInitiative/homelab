@@ -16,13 +16,22 @@ data:
           # Routed through local model-shim sidecar (127.0.0.1:8001), which
           # auto-discovers the active resident head's /v1/models ID from
           # dgx-spark-backend so Conductor swaps require zero config merges.
+          # The wildcard deployment below exposes the live resident id for
+          # display; keep this alias's model label stable.
           model: openai/dgx-spark
           api_base: http://127.0.0.1:8001/v1
           api_key: sk-local
         model_info:
-          max_input_tokens: 512000
+          # DeepSeek-V4.1-Flash-1214 (dsgb10, TP=4) serves --max-ctx 1048576.
+          max_input_tokens: 1048576
           max_output_tokens: 32768
-          max_tokens: 512000
+          max_tokens: 1048576
+          # DeepSeek-V4.1-Flash-1214 list price (peak hours, USD/token):
+          # $0.30/M input (cache miss), $1.20/M output, $0.006/M cache read.
+          # (Off-peak is half; we use peak as a conservative estimator.)
+          input_cost_per_token: 3.0e-7
+          output_cost_per_token: 1.2e-6
+          cache_read_input_token_cost: 6.0e-9
           disable_background_health_check: true
       - model_name: qwen3.8-flash-next-halogen
         litellm_params:
@@ -39,10 +48,29 @@ data:
           api_base: http://127.0.0.1:8001/v1
           api_key: sk-local
         model_info:
-          max_input_tokens: 512000
+          # DeepSeek-V4.1-Flash-1214 (dsgb10, TP=4) serves --max-ctx 1048576.
+          max_input_tokens: 1048576
           max_output_tokens: 32768
-          max_tokens: 512000
+          max_tokens: 1048576
+          # DeepSeek-V4.1-Flash-1214 list price (peak hours, USD/token).
+          input_cost_per_token: 3.0e-7
+          output_cost_per_token: 1.2e-6
+          cache_read_input_token_cost: 6.0e-9
           disable_background_health_check: true
+      # Dynamic model discovery: LiteLLM queries the model-shim's /v1/models
+      # (which proxies the active head) and lists the live resident id under
+      # this prefix (e.g. dgx-spark/DeepSeek-V4.1-Flash-1214). pi's
+      # remote-providers extension folds that live id into the stable dgx-spark
+      # alias's display name, so resident swaps need zero config merges.
+      - model_name: "dgx-spark/*"
+        litellm_params:
+          model: "openai/*"
+          api_base: http://127.0.0.1:8001/v1
+          api_key: sk-local
+        model_info:
+          input_cost_per_token: 3.0e-7
+          output_cost_per_token: 1.2e-6
+          cache_read_input_token_cost: 6.0e-9
       - model_name: qwen3.8-flash-next-halogen-gated
         litellm_params:
           model: openai/qwen3.8-flash-next-halogen
@@ -208,6 +236,9 @@ data:
     # (AI_GATE_LOCAL_MODELS), -gated twins scanned. Canaried on ai-proxy-test
     # / ai-test (DEC-0037 soak) before this flip.
     litellm_settings:
+      # Expand wildcard deployments (dgx-spark/*) from the upstream /v1/models
+      # so the live resident id shows up dynamically in /v1/models.
+      check_provider_endpoint: true
       callbacks:
         - custom_guardrail.ai_gate.proxy_handler_instance
         - prometheus
@@ -1285,7 +1316,7 @@ spec:
       # config.yaml is mounted with subPath; bump this when it changes so
       # LiteLLM reloads the ConfigMap on a safe rolling restart.
       annotations:
-        homelab.io/config-revision: "ergo-512k-nohc-20261214"
+        homelab.io/config-revision: "dsv41-1214-1m-dyn-20261218"
     spec:
       securityContext:
         seccompProfile:
@@ -1584,14 +1615,32 @@ data:
           # Routed through local model-shim sidecar (127.0.0.1:8001), which
           # auto-discovers the active resident head's /v1/models ID from
           # dgx-spark-backend so Conductor swaps require zero config merges.
+          # The wildcard deployment below exposes the live resident id for
+          # display; keep this alias's model label stable.
           model: openai/dgx-spark
           api_base: http://127.0.0.1:8001/v1
           api_key: sk-local
         model_info:
-          max_input_tokens: 512000
+          # DeepSeek-V4.1-Flash-1214 (dsgb10, TP=4) serves --max-ctx 1048576.
+          max_input_tokens: 1048576
           max_output_tokens: 32768
-          max_tokens: 512000
+          max_tokens: 1048576
+          # DeepSeek-V4.1-Flash-1214 list price (peak hours, USD/token).
+          input_cost_per_token: 3.0e-7
+          output_cost_per_token: 1.2e-6
+          cache_read_input_token_cost: 6.0e-9
           disable_background_health_check: true
+      # Dynamic model discovery (see ai-proxy-config); lists the live resident
+      # id as dgx-spark/<id> for pi's display-name resolution.
+      - model_name: "dgx-spark/*"
+        litellm_params:
+          model: "openai/*"
+          api_base: http://127.0.0.1:8001/v1
+          api_key: sk-local
+        model_info:
+          input_cost_per_token: 3.0e-7
+          output_cost_per_token: 1.2e-6
+          cache_read_input_token_cost: 6.0e-9
       - model_name: qwen3.8-flash-next-halogen
         litellm_params:
           model: openai/qwen3.8-flash-next-halogen
@@ -1604,6 +1653,9 @@ data:
       health_check_ignore_transient_errors: true
       store_prompts_in_spend_logs: false
     litellm_settings:
+      # Expand wildcard deployments (dgx-spark/*) from the upstream /v1/models
+      # so the live resident id shows up dynamically in /v1/models.
+      check_provider_endpoint: true
       # AiGate registered as a custom callback (litellm_settings.callbacks is the
       # reliably-wired registration path on this LiteLLM build; the top-level
       # guardrails: v2 registry did not reach proxy_logging_obj on main-stable).
@@ -1664,7 +1716,7 @@ spec:
       # config.yaml is mounted with subPath; bump this when it changes so
       # LiteLLM reloads the ConfigMap on a safe rolling restart.
       annotations:
-        homelab.io/config-revision: "ergo-512k-nohc-20261214"
+        homelab.io/config-revision: "dsv41-1214-1m-dyn-20261218"
     spec:
       securityContext:
         seccompProfile:
