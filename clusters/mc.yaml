@@ -374,6 +374,8 @@ apps:
                 value: "40"
               - name: MALLOC_ARENA_MAX
                 value: "2"
+              - name: JFS_DROP_OSCACHE
+                value: "1"
             mountOptions:
               - cache-dir=/mnt/jfs-cache
               - cache-size=550000
