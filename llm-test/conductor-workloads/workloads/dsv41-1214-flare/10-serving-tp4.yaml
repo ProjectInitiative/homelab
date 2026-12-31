@@ -1,0 +1,614 @@
+# DeepSeek-V4.1-Flash-1214 TP=4 serving (NVIDIA Hyperflare v0.8.1) on 4x DGX Sparks.
+#
+# Physical switchless ring order:
+#   sextant (rank 0, 172.16.4.56) -> chronometer (rank 1, 172.16.4.55)
+#   -> octant (rank 2, 172.16.4.57) -> astrolabe (rank 3, 172.16.4.54) -> sextant.
+#
+# Member Deployments omit `spec.replicas` because Conductor owns runtime scaling.
+# Weights/cores live on the shared JuiceFS gcache ring PVC (model-cache-ephemeral-v2,
+# 550 GB/node = 2.2 TB LRU pool across the 4 Sparks over 200G CX7 RDMA) so no extra
+# local hostPath staging duplicates weights outside the ring.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dsv41-1214-flare-api
+  namespace: llm-test
+  labels: {lane: dsv41-1214-flare}
+spec:
+  selector: {app: dsv41-1214-flare-head}
+  ports:
+    - {name: http, port: 8000, targetPort: 8000, protocol: TCP}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dsv41-1214-flare-config
+  namespace: llm-test
+  labels: {lane: dsv41-1214-flare}
+data:
+  # Pinned from local-inference-lab/DeepSeek-V4.1-Flash-1214-FLARE@gb10/publisher.json
+  # Fingerprint (SHA256 of raw Ed25519 public key):
+  #   937c0143f6856d3ee8ad164f62e3d804bd825d7a8750d0accb9a5849f703a8c1
+  publisher.json: |
+    [
+      {
+        "name": "Local Inference Lab, Inc.",
+        "namespace": "local-inference-lab",
+        "public_key": [
+          255, 40, 205, 49, 22, 58, 37, 174,
+          143, 52, 11, 7, 48, 227, 103, 28,
+          37, 66, 249, 163, 14, 192, 27, 219,
+          237, 234, 121, 58, 151, 247, 195, 125
+        ],
+        "development": false
+      }
+    ]
+
+  write-flare-config.py: |
+    #!/usr/bin/env python3
+    """Generate per-host Flare [roce] config.toml from /etc/dgx-spark/rdma-fabric.json."""
+    import json, os, pathlib
+
+    rank = int(os.environ["RANK"])
+    RING_CONTROL = {
+        0: "172.16.4.56",  # sextant
+        1: "172.16.4.55",  # chronometer
+        2: "172.16.4.57",  # octant
+        3: "172.16.4.54",  # astrolabe
+    }
+    peer_ctrls = {RING_CONTROL[(rank + 1) % 4], RING_CONTROL[(rank + 3) % 4]}
+    fabric = json.loads(pathlib.Path("/etc/dgx-spark/rdma-fabric.json").read_text())
+
+    devices = []
+    for link in sorted(fabric["links"], key=lambda l: l["interface"]):
+        if link["peerControlAddress"] not in peer_ctrls:
+            continue
+        netdev = link["interface"]
+        hcas = sorted(p.name for p in (pathlib.Path("/sys/class/net") / netdev / "device/infiniband").iterdir())
+        if len(hcas) != 1:
+            raise SystemExit(f"rank {rank}: expected 1 HCA for {netdev}, got {hcas}")
+        if hcas[0] not in devices:
+            devices.append(hcas[0])
+
+    if not devices or len(devices) > 4:
+        raise SystemExit(f"rank {rank}: expected 1..4 RoCEv2 HCAs for ring peers, got {devices}")
+
+    out = pathlib.Path("/tmp/flare/config.toml")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    dev_list = ", ".join(f'"{d}"' for d in devices)
+    out.write_text(f"[roce]\ndevices = [{dev_list}]\n")
+    print(f"rank {rank}: wrote {out} with devices={devices}", flush=True)
+
+  stage-rank-core.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rank="${RANK:?RANK required (0-3)}"
+    REPO="local-inference-lab/DeepSeek-V4.1-Flash-1214-FLARE"
+    REV="55111f629c89355fb364ed3d5d5dd627787b4921"
+    BASE="/models/dsv41-1214-flare"
+    CORE_CACHE="${BASE}/cores"
+    TRANSPORT="${BASE}/hf-transport-r${rank}"
+    SHARED_READY="${BASE}/.ready-${REV:0:7}"
+    SHARED_PATH="${BASE}/.core-path-${REV:0:7}"
+    RANK_READY="${BASE}/.ready-${REV:0:7}-r${rank}"
+    RANK_PATH="${BASE}/.core-path-${REV:0:7}-r${rank}"
+    mkdir -p "$CORE_CACHE"
+
+    # Prefer the single shared core pre-warmed by 05-dsv41-1214-flare-download-v1.
+    for pf in "$SHARED_PATH" "$RANK_PATH"; do
+      if [[ -s "$pf" ]]; then
+        core_path="$(cat "$pf")"
+        if [[ -f "${core_path}/model.safetensors" ]]; then
+          echo "rank ${rank}: gcache ring core ready at ${core_path}"
+          exit 0
+        fi
+      fi
+    done
+
+    # Fallback: rank 0 downloads into the shared JuiceFS gcache ring; workers wait.
+    if [[ "$rank" != "0" ]]; then
+      echo "rank ${rank}: waiting for ${SHARED_PATH} on model-cache-ephemeral-v2..."
+      for _ in $(seq 1 360); do
+        if [[ -f "$SHARED_READY" && -s "$SHARED_PATH" ]]; then
+          core_path="$(cat "$SHARED_PATH")"
+          if [[ -f "${core_path}/model.safetensors" ]]; then
+            echo "rank ${rank}: shared core ready at ${core_path}"
+            exit 0
+          fi
+        fi
+        sleep 10
+      done
+      echo "rank ${rank}: timed out waiting for shared core on model-cache-ephemeral-v2" >&2
+      exit 1
+    fi
+
+    mkdir -p "$TRANSPORT"
+    token_args=()
+    if [[ -n "${HF_TOKEN:-}" ]]; then
+      printf '%s\n' "$HF_TOKEN" > /tmp/hf_token
+      chmod 600 /tmp/hf_token
+      token_args=(--token-file /tmp/hf_token)
+    fi
+
+    echo "rank 0: downloading TP4 core to JuiceFS gcache ring (${CORE_CACHE})..."
+    core_path=$(flare download "${REPO}" \
+      --revision "$REV" \
+      --tensor-parallel 4 \
+      --publisher-keys /config/publisher.json \
+      --cache-dir "$TRANSPORT" \
+      --core-cache "$CORE_CACHE" \
+      "${token_args[@]}")
+    rm -f /tmp/hf_token
+    test -f "${core_path}/model.safetensors" || { echo "model.safetensors missing in ${core_path}" >&2; exit 1; }
+    printf '%s\n' "$core_path" > "$SHARED_PATH"
+    printf '%s\n' "$REV" > "$SHARED_READY"
+    printf '%s\n' "$core_path" > "$RANK_PATH"
+    printf '%s\n' "$REV" > "$RANK_READY"
+    rm -rf "${TRANSPORT:?}"/*
+    echo "rank 0: staged ${core_path} on gcache ring"
+
+  launch-rank.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rank="${RANK:?RANK required (0-3)}"
+    REV="55111f629c89355fb364ed3d5d5dd627787b4921"
+    BASE="/models/dsv41-1214-flare"
+    CORE_PATH=""
+    for pf in "${BASE}/.core-path-${REV:0:7}" "${BASE}/.core-path-${REV:0:7}-r${rank}"; do
+      if [[ -s "$pf" ]]; then
+        CORE_PATH="$(cat "$pf")"
+        break
+      fi
+    done
+    test -n "$CORE_PATH" || { echo "rank ${rank}: gcache ring core path missing under ${BASE}" >&2; exit 1; }
+    MODEL_FILE="${CORE_PATH}/model.safetensors"
+    test -f "$MODEL_FILE" || { echo "rank ${rank}: missing ${MODEL_FILE}" >&2; exit 1; }
+
+    python3 /config/write-flare-config.py
+
+    # Switchless 4-node ring: --roce-ring --roce-proxy uses neighbor QPs with the
+    # pure-Rust CPU relay (no host tc flower hairpin rules required).
+    # Optional upgrade: replace --roce-proxy with --roce-hairpin after running
+    # scripts/setup_cx7_hairpin_ring.sh --apply on all 4 Sparks.
+    COMMON_ARGS=(
+      --config /tmp/flare/config.toml
+      --rank "$rank"
+      --rendezvous "${RENDEZVOUS_ADDR:-172.16.4.56:29800}"
+      --prestaged
+      --verify-weights
+      --deployment gb10-tp4-cluster
+      --tensor-parallel 4
+      --roce-ring
+      --roce-proxy
+      --publisher-keys /config/publisher.json
+      --dangerously-accept-publisher local-inference-lab
+      --dangerously-approve-key 937c0143f6856d3ee8ad164f62e3d804bd825d7a8750d0accb9a5849f703a8c1
+      --max-concurrency 32
+      --mtp-draft-tokens 7
+      --mtp-adaptive-verification
+      --scheduler-policy balanced
+      # Low-latency hybrid Engram profile (1/2 Engram in RAM + resident scales, 1.36M KV, 0 B swap).
+      # For high-KV disk-backed mode (~31M KV), change to:
+      #   --embedding-table-cache-size 2GiB --memory-limit=-8G
+      --embedding-table-storage disk
+      --embedding-table-resident-scales
+      --embedding-table-cache-size 25GiB
+      --embedding-table-workers 4
+      --kv-cache-limit memory
+      --memory-limit=-10G
+    )
+
+    if [[ -s /rendezvous/rv.key ]]; then
+      COMMON_ARGS+=(--rendezvous-token-file /rendezvous/rv.key)
+    else
+      echo "rank ${rank}: WARN: /rendezvous/rv.key absent; running plaintext rendezvous on cluster network" >&2
+    fi
+
+    if [[ "$rank" == "0" ]]; then
+      COMMON_ARGS+=(--host 0.0.0.0 --port 8000 --no-advertise)
+    fi
+
+    exec flare run "$MODEL_FILE" "${COMMON_ARGS[@]}"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsv41-1214-flare-head
+  namespace: llm-test
+  labels: {app: dsv41-1214-flare-head, lane: dsv41-1214-flare, serving.homelab.io/alias: dgx-spark}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dsv41-1214-flare-head}
+  template:
+    metadata:
+      labels: {app: dsv41-1214-flare-head, lane: dsv41-1214-flare, serving.homelab.io/alias: dgx-spark}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      runtimeClassName: nvidia-rdma
+      hostNetwork: true
+      hostIPC: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: sextant}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {lane: dsv41-1214-flare}}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: stage-rank-core
+          # Pin @sha256:<digest> after running image/00-image-build.yaml.
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/config/stage-rank-core.sh"]
+          env:
+            - {name: RANK, value: "0"}
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef: {name: huggingface, key: HF_TOKEN, optional: true}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            - {name: flare-config, mountPath: /config, readOnly: true}
+        - name: reclaim-vm-cache
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${FLARE_MIN_AVAIL_GIB:-110} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: FLARE_MIN_AVAIL_GIB, value: "110"}
+          securityContext: {privileged: true}
+      containers:
+        - name: flare
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/config/launch-rank.sh"]
+          env:
+            - {name: RANK, value: "0"}
+            - {name: RENDEZVOUS_ADDR, value: "172.16.4.56:29800"}
+          ports:
+            - {name: http, containerPort: 8000, protocol: TCP}
+            - {name: rendezvous, containerPort: 29800, protocol: TCP}
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 90
+          livenessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 900
+            periodSeconds: 30
+            failureThreshold: 6
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          resources:
+            requests: {cpu: "8", memory: 16Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+            limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: flare-config, mountPath: /config, readOnly: true}
+            - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
+            - {name: rendezvous-token, mountPath: /rendezvous, readOnly: true}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: flare-config
+          configMap: {name: dsv41-1214-flare-config, defaultMode: 0555}
+        - name: fabric-inventory
+          hostPath: {path: /var/lib/dgx-spark/rdma-fabric.json, type: File}
+        - name: rendezvous-token
+          secret: {secretName: dsv41-1214-flare-rendezvous, defaultMode: 0400, optional: true}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsv41-1214-flare-worker-a
+  namespace: llm-test
+  labels: {app: dsv41-1214-flare-worker-a, lane: dsv41-1214-flare}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dsv41-1214-flare-worker-a}
+  template:
+    metadata:
+      labels: {app: dsv41-1214-flare-worker-a, lane: dsv41-1214-flare}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      runtimeClassName: nvidia-rdma
+      hostNetwork: true
+      hostIPC: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: chronometer}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {lane: dsv41-1214-flare}}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: stage-rank-core
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/config/stage-rank-core.sh"]
+          env:
+            - {name: RANK, value: "1"}
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef: {name: huggingface, key: HF_TOKEN, optional: true}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            - {name: flare-config, mountPath: /config, readOnly: true}
+        - name: reclaim-vm-cache
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${FLARE_MIN_AVAIL_GIB:-110} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: FLARE_MIN_AVAIL_GIB, value: "110"}
+          securityContext: {privileged: true}
+      containers:
+        - name: flare
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/config/launch-rank.sh"]
+          env:
+            - {name: RANK, value: "1"}
+            - {name: RENDEZVOUS_ADDR, value: "172.16.4.56:29800"}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          resources:
+            requests: {cpu: "8", memory: 16Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+            limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: flare-config, mountPath: /config, readOnly: true}
+            - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
+            - {name: rendezvous-token, mountPath: /rendezvous, readOnly: true}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: flare-config
+          configMap: {name: dsv41-1214-flare-config, defaultMode: 0555}
+        - name: fabric-inventory
+          hostPath: {path: /var/lib/dgx-spark/rdma-fabric.json, type: File}
+        - name: rendezvous-token
+          secret: {secretName: dsv41-1214-flare-rendezvous, defaultMode: 0400, optional: true}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsv41-1214-flare-worker-b
+  namespace: llm-test
+  labels: {app: dsv41-1214-flare-worker-b, lane: dsv41-1214-flare}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dsv41-1214-flare-worker-b}
+  template:
+    metadata:
+      labels: {app: dsv41-1214-flare-worker-b, lane: dsv41-1214-flare}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      runtimeClassName: nvidia-rdma
+      hostNetwork: true
+      hostIPC: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: octant}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {lane: dsv41-1214-flare}}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: stage-rank-core
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/config/stage-rank-core.sh"]
+          env:
+            - {name: RANK, value: "2"}
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef: {name: huggingface, key: HF_TOKEN, optional: true}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            - {name: flare-config, mountPath: /config, readOnly: true}
+        - name: reclaim-vm-cache
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${FLARE_MIN_AVAIL_GIB:-110} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: FLARE_MIN_AVAIL_GIB, value: "110"}
+          securityContext: {privileged: true}
+      containers:
+        - name: flare
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/config/launch-rank.sh"]
+          env:
+            - {name: RANK, value: "2"}
+            - {name: RENDEZVOUS_ADDR, value: "172.16.4.56:29800"}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          resources:
+            requests: {cpu: "8", memory: 16Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+            limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: flare-config, mountPath: /config, readOnly: true}
+            - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
+            - {name: rendezvous-token, mountPath: /rendezvous, readOnly: true}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: flare-config
+          configMap: {name: dsv41-1214-flare-config, defaultMode: 0555}
+        - name: fabric-inventory
+          hostPath: {path: /var/lib/dgx-spark/rdma-fabric.json, type: File}
+        - name: rendezvous-token
+          secret: {secretName: dsv41-1214-flare-rendezvous, defaultMode: 0400, optional: true}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsv41-1214-flare-worker-c
+  namespace: llm-test
+  labels: {app: dsv41-1214-flare-worker-c, lane: dsv41-1214-flare}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dsv41-1214-flare-worker-c}
+  template:
+    metadata:
+      labels: {app: dsv41-1214-flare-worker-c, lane: dsv41-1214-flare}
+    spec:
+      priorityClassName: llm-serving-critical
+      automountServiceAccountToken: false
+      runtimeClassName: nvidia-rdma
+      hostNetwork: true
+      hostIPC: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 120
+      nodeSelector: {gpu: dgx-spark, gpu-vendor: nvidia, kubernetes.io/hostname: astrolabe}
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {lane: dsv41-1214-flare}}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: stage-rank-core
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/config/stage-rank-core.sh"]
+          env:
+            - {name: RANK, value: "3"}
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef: {name: huggingface, key: HF_TOKEN, optional: true}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            - {name: flare-config, mountPath: /config, readOnly: true}
+        - name: reclaim-vm-cache
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -euo pipefail
+              threshold_kib=$(( ${FLARE_MIN_AVAIL_GIB:-110} * 1048576 ))
+              for attempt in $(seq 1 60); do
+                before=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                echo "cache reclaim attempt ${attempt}/60: MemAvailable=${before} KiB"
+                sync
+                echo 3 > /proc/sys/vm/drop_caches
+                after=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+                if (( after >= threshold_kib )); then
+                  echo "cache reclaim passed: MemAvailable=${after} KiB"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "FATAL: MemAvailable remained below ${threshold_kib} KiB" >&2
+              exit 1
+          env:
+            - {name: FLARE_MIN_AVAIL_GIB, value: "110"}
+          securityContext: {privileged: true}
+      containers:
+        - name: flare
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/config/launch-rank.sh"]
+          env:
+            - {name: RANK, value: "3"}
+            - {name: RENDEZVOUS_ADDR, value: "172.16.4.56:29800"}
+          securityContext:
+            capabilities: {add: [IPC_LOCK]}
+          resources:
+            requests: {cpu: "8", memory: 16Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+            limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: flare-config, mountPath: /config, readOnly: true}
+            - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
+            - {name: rendezvous-token, mountPath: /rendezvous, readOnly: true}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: flare-config
+          configMap: {name: dsv41-1214-flare-config, defaultMode: 0555}
+        - name: fabric-inventory
+          hostPath: {path: /var/lib/dgx-spark/rdma-fabric.json, type: File}
+        - name: rendezvous-token
+          secret: {secretName: dsv41-1214-flare-rendezvous, defaultMode: 0400, optional: true}

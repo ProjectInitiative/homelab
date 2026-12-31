@@ -1,10 +1,12 @@
-# Native arm64 image for MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (dsgb10 engine).
+# Native arm64 image for MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (dsgb10 engine, v1.10 / CUDA 13.5).
 # Builds:
 #   - C++/CUDA engine & weight tools (dsgb10_rank, dsw_convert, dsw_verify, dsw_load, engram_pack) for sm_121a (GB10)
 #   - Rust HTTP frontend (dsfront)
-#   - Python vision side-encoder runtime (torch, pillow, safetensors, av)
-ARG CUDA_DEVEL_IMAGE=nvidia/cuda:13.0.1-devel-ubuntu24.04
-ARG CUDA_RUNTIME_IMAGE=nvidia/cuda:13.0.1-runtime-ubuntu24.04
+#   - Python vision side-encoder runtime (torch, numpy, pillow, safetensors, av)
+# CUDA 13.5 matches kVerifiedExpfToolkit (CUDART_VERSION == 13050) and enables Driver 620+ green contexts (opt-in)
+# and batched D2D session copies (cudaMemcpyBatchAsync, on by default on CUDA 13.0+ drivers).
+ARG CUDA_DEVEL_IMAGE=nvidia/cuda:13.5.1-devel-ubuntu24.04
+ARG CUDA_RUNTIME_IMAGE=nvidia/cuda:13.5.1-runtime-ubuntu24.04
 
 FROM ${CUDA_DEVEL_IMAGE} AS engine-builder
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -14,6 +16,7 @@ WORKDIR /src
 COPY . .
 RUN cmake -S ds41f-4xgx10-switchless/engine -B /build/engine -G Ninja \
     -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
+    -DDSGB10_RANKS=4 \
     && cmake --build /build/engine --target dsgb10_rank dsw_convert dsw_verify dsw_load engram_pack -j"$(nproc)"
 
 FROM rust:1.86-bookworm AS front-builder

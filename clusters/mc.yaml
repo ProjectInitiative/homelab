@@ -355,10 +355,15 @@ apps:
           #   arm64 sha256:ad6dd3938bd052c3714c5669a4bbfeda18f6625673ffea0660cd2ad22660c82c
           #   amd64 sha256:cb290052e65a1a4da31f1e27fcfbed5acd2dc46b5e199df23ea67d32738c4e7e
           # (amd64 available for future capstan rings; not pinned anywhere yet.)
+          # 2026-12-31: bumped cac85316 -> 59fc584d (fix/gcache-conn-pool):
+          # adds MsgBlockRangeReq (0x06) + io.ReaderAt so sub-block random reads
+          # (e.g. 4 KiB Engram lookups) hit the 200G RDMA peer cache ring instead
+          # of bypassing gcache to Garage S3. Modestly raised prefetch/downloads
+          # under the 12Gi limit + GOMEMLIMIT=2500MiB (live RSS ~130 MiB).
           - pvcSelector:
               matchName: model-cache-ephemeral-v2
               matchStorageClassName: juicefs-cache-sc
-            ceMountImage: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:cac85316-rdma-arm64@sha256:9bb6b6e51804879b05436b8993909f98bb7fd7d2c386e75c1d7c884ebc7bcc00
+            ceMountImage: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:59fc584d-rdma-arm64@sha256:1e96bd4420e4e260273b33a9025b53c6a4835b08c7c01ee21297b3c999ffbaa7
             hostNetwork: true
             dnsPolicy: ClusterFirstWithHostNet
             # 2026-12-12: 2p5 expert reads OOMKilled this mount at 6Gi and
@@ -379,10 +384,10 @@ apps:
             mountOptions:
               - cache-dir=/mnt/jfs-cache
               - cache-size=550000
-              - prefetch=1
-              - max-readahead=16M
-              - buffer-size=128M
-              - max-downloads=8
+              - prefetch=2
+              - max-readahead=64M
+              - buffer-size=256M
+              - max-downloads=32
               - cache-eviction=lru
               - cache-group=dgx-model-cache-ephemeral
               - group-listen=:13913
