@@ -1,7 +1,7 @@
 # One-shot native arm64 BuildKit build of the dsgb10 engine + dsfront image.
 #
 # Source: MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks @
-#   b338f887fa36a5d562d135f04c4b956a63e9d636 (v1.6)
+#   277beedba39877b0e10c00121c728d6782bdf1d7 (v1.10)
 #
 # NOT part of the lane kustomization. Run only when a DGX Spark node has
 # sufficient free memory (32-48 GiB):
@@ -10,7 +10,7 @@
 #   kubectl -n llm-test patch job dsv41-1214-dsgb10-image-build --type=merge -p '{"spec":{"suspend":false}}'
 #   kubectl -n llm-test logs -f job/dsv41-1214-dsgb10-image-build
 #
-# Then pin the resulting digest in ../06-dsv41-1214-prepare.yaml and ../10-serving-tp4.yaml.
+# Then pin the resulting digest in ../10-serving-tp4.yaml (prepare-v1 weights/Engram format is unchanged from v1.5.1).
 ---
 apiVersion: batch/v1
 kind: Job
@@ -54,10 +54,10 @@ spec:
             - |
               set -eu
               src=/workspace/src
-              commit=b338f887fa36a5d562d135f04c4b956a63e9d636
+              commit=277beedba39877b0e10c00121c728d6782bdf1d7
               test -s "$src/Dockerfile" || { echo "Dockerfile missing" >&2; exit 1; }
               test "$(git -C "$src" rev-parse HEAD)" = "$commit"
-              image=local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:b338f88-arm64
+              image=local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:277beed-arm64
               echo "building $image from DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks $commit"
               exec buildctl-daemonless.sh build \
                 --frontend dockerfile.v0 \
@@ -90,7 +90,7 @@ spec:
             - |
               set -eu
               src=/workspace/src
-              commit=b338f887fa36a5d562d135f04c4b956a63e9d636
+              commit=277beedba39877b0e10c00121c728d6782bdf1d7
               mkdir -p "$src"
               git init "$src"
               git -C "$src" remote add origin https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks.git

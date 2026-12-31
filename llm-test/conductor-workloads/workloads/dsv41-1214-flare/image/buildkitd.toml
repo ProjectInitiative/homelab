@@ -1,0 +1,2 @@
+[registry."local-registry.registry.svc.cluster.local:5000"]
+  http = true

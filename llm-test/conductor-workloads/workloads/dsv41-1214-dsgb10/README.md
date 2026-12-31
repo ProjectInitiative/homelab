@@ -1,16 +1,22 @@
 # DeepSeek-V4.1-Flash-1214 (dsgb10 custom engine, TP=4)
 
-Kubernetes/Conductor bundle for [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) at `b338f887fa36a5d562d135f04c4b956a63e9d636` (v1.6) serving `deepseek-ai/DeepSeek-V4.1-Flash-1214` (`8108c1f477ea07125394e8be834696f6f9b13cfe`).
+Kubernetes/Conductor bundle for [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) at `277beedba39877b0e10c00121c728d6782bdf1d7` (v1.10, CUDA 13.5) serving `deepseek-ai/DeepSeek-V4.1-Flash-1214` (`8108c1f477ea07125394e8be834696f6f9b13cfe`).
 
 ## Runbook
 
-1. **Build and push the arm64 image** (requires 32-48 GiB free on an arm64 node):
+1. **Build and push the arm64 image** (requires 32-48 GiB free on an arm64 node; builds with `nvidia/cuda:13.5.1-*-ubuntu24.04`):
    ```bash
    kubectl apply -k llm-test/conductor-workloads/workloads/dsv41-1214-dsgb10/image
    kubectl -n llm-test patch job dsv41-1214-dsgb10-image-build --type=merge -p '{"spec":{"suspend":false}}'
    kubectl -n llm-test logs -f job/dsv41-1214-dsgb10-image-build
    ```
-   Pin the pushed digest in `06-dsv41-1214-prepare.yaml` and `10-serving-tp4.yaml`.
+   Pin the pushed `277beed-arm64` digest in `10-serving-tp4.yaml` (all 12 container/initContainer image lines). Existing `v1.5.1` `.dsw` and Engram outputs remain compatible — `prepare-v1` does not need to be re-run for `v1.5.1 -> v1.10`.
+
+## v1.10 Notes
+
+- **Switchless ring topology:** `DSGB10_RING_DIRECT` and `DSGB10_RING_RSBAL` are intentionally left unset because this cluster is wired as a switchless 4-node ring (`sextant -> chronometer -> octant -> astrolabe`).
+- **CUDA 13.5 & Driver 620+:** The image builds against CUDA 13.5 (`CUDART_VERSION == 13050`, verified `sm_121a` `expf`), enabling batched D2D session copies (`cudaMemcpyBatchAsync`, automatic on CUDA 13.0+ drivers). Opt-in `DSGB10_GREEN_CTX=wq|sc2ov` requires Driver `620+`.
+- **Vision startup order (`v1.9.1`):** `launch-rank.sh` starts and warms `vision_encoder.py` (with `MALLOC_ARENA_MAX=2` and `{"ping": true}` readiness check, falling back to TCP connect on pre-`v1.9.1` images) **before** launching `dsgb10_rank` to avoid unified-memory CUDA OOMs.
 
 2. **Demote `ergo-tessera`** (frees all 4 DGX Spark GPUs for weight tiling and serving):
    ```bash

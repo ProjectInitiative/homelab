@@ -152,6 +152,8 @@ data:
     mkdir -p /tmp/logs /tmp/service /spill
     python3 /launch/build-fleet.py
 
+    # v1.10 TP=4 lossless defaults (matches upstream scripts/common.sh for FABRIC_MODE=ring).
+    # Note: DSGB10_RING_DIRECT / DSGB10_RING_RSBAL are intentionally unset on this switchless ring.
     export DSGB10_BUDGET=1
     export DSGB10_END_EARLY=1
     export DSGB10_DRAFT1=5
@@ -164,6 +166,9 @@ data:
     export DSGB10_CERT_DELTA=8.5
     export DSGB10_WIDE_SH=1
     export DSGB10_WIDE_AR=2
+    export DSGB10_CF_GUMBEL_MLP=1
+    export DSGB10_PF_DMR_RSB=1
+    export DSGB10_MARKOV_PKT=1
     export DSGB10_L2PF="d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
     export DSGB10_PF_TUNE="hc,small,down=2560"
     export DSGB10_DRAFT_MAX=7
@@ -188,6 +193,11 @@ data:
     export DSGB10_COPY_SW=1
     export DSGB10_COPY_DELTA=1
     export SPARK_ATTIC=0
+    # Optional v1.10 opt-ins (leave unset for strictly lossless defaults):
+    #   DSGB10_GREEN_CTX=wq|sc2ov   # CUDA 13.5 Green Contexts; requires Driver 620+
+    #   DSGB10_OEA=4,12,9           # +15-16% c16 tok/s (lossy MoE gating)
+    #   DSGB10_NON_BOS_GUARD=1      # mask 22 BOS-spine experts for non-BOS tokens
+    #   DSGB10_SERIAL_REQ=1         # FIFO serial request admission
 
     SNAP=/models/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe
     SOCK=/tmp/dsgb10-engine.sock
@@ -205,7 +215,7 @@ data:
       --slots 16
       --big-slots 16
       --session-margin-gib 4
-      --prefill-rows 12288
+      --prefill-rows 16384
       --ring-cap 16777216
       --draft-head4
       --draft-markov8
@@ -215,12 +225,58 @@ data:
       exec "${ENGINE_CMD[@]}"
     fi
 
-    "${ENGINE_CMD[@]}" &
-    ENG_PID=$!
-
-    /opt/vision-venv/bin/python /opt/dsgb10/vision/vision_encoder.py \
+    # v1.9.1: start and warm the vision side-encoder BEFORE dsgb10_rank claims ~107 GiB/rank
+    # of unified GB10 memory, avoiding NVRM kgrctxAllocMainCtxBuffer CUDA OOMs.
+    MALLOC_ARENA_MAX=2 /opt/vision-venv/bin/python /opt/dsgb10/vision/vision_encoder.py \
       --model "$SNAP" --port 18950 --max-images 50 --max-rows 55000 --cache-mb 1024 &
     VIS_PID=$!
+
+    if grep -q '"ping"' /opt/dsgb10/vision/vision_encoder.py 2>/dev/null; then
+      python3 - <<'PY'
+    import json, socket, struct, sys, time
+    deadline = time.monotonic() + 60.0
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", 18950), timeout=2.0) as s:
+                s.settimeout(2.0)
+                payload = b'{"ping":true}'
+                s.sendall(struct.pack("<I", len(payload)) + payload)
+                def rx(n):
+                    b = bytearray()
+                    while len(b) < n:
+                        c = s.recv(n - len(b))
+                        if not c:
+                            raise EOFError
+                        b += c
+                    return bytes(b)
+                (hlen,) = struct.unpack("<I", rx(4))
+                hdr = json.loads(rx(hlen))
+                (dlen,) = struct.unpack("<Q", rx(8))
+                if dlen:
+                    rx(dlen)
+                if hdr.get("ok") is True:
+                    sys.exit(0)
+        except OSError:
+            time.sleep(1.0)
+    sys.exit("vision encoder did not answer ping within 60s")
+    PY
+    else
+      # Fallback for pre-v1.9.1 images (cc31544) before 277beed-arm64 is built & pinned.
+      python3 - <<'PY'
+    import socket, sys, time
+    deadline = time.monotonic() + 60.0
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", 18950), timeout=2.0):
+                sys.exit(0)
+        except OSError:
+            time.sleep(1.0)
+    sys.exit("vision encoder did not bind 127.0.0.1:18950 within 60s")
+    PY
+    fi
+
+    "${ENGINE_CMD[@]}" &
+    ENG_PID=$!
 
     dsfront serve \
       --listen 127.0.0.1:8000 \
@@ -281,6 +337,8 @@ spec:
       # (ignoring reclaimable page cache), so drop host page caches before
       # dsgb10_rank sizes its session store.
       initContainers:
+        # Rebuild image/00-image-build.yaml (277beed-arm64, v1.10 / CUDA 13.5) and replace all
+        # 12 image digests below to activate v1.10 engine/vision changes.
         - name: stage-engram
           image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:b338f88-arm64@sha256:2c3f6754fffb3ab380455de2490f18f3a9e7736abe36a265c225f5413ef60c04
           command: ["/bin/bash", "-ec"]
@@ -406,6 +464,8 @@ spec:
       # (ignoring reclaimable page cache), so drop host page caches before
       # dsgb10_rank sizes its session store.
       initContainers:
+        # Rebuild image/00-image-build.yaml (277beed-arm64, v1.10 / CUDA 13.5) and replace all
+        # 12 image digests below to activate v1.10 engine/vision changes.
         - name: stage-engram
           image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:b338f88-arm64@sha256:2c3f6754fffb3ab380455de2490f18f3a9e7736abe36a265c225f5413ef60c04
           command: ["/bin/bash", "-ec"]
@@ -516,6 +576,8 @@ spec:
       # (ignoring reclaimable page cache), so drop host page caches before
       # dsgb10_rank sizes its session store.
       initContainers:
+        # Rebuild image/00-image-build.yaml (277beed-arm64, v1.10 / CUDA 13.5) and replace all
+        # 12 image digests below to activate v1.10 engine/vision changes.
         - name: stage-engram
           image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:b338f88-arm64@sha256:2c3f6754fffb3ab380455de2490f18f3a9e7736abe36a265c225f5413ef60c04
           command: ["/bin/bash", "-ec"]
@@ -626,6 +688,8 @@ spec:
       # (ignoring reclaimable page cache), so drop host page caches before
       # dsgb10_rank sizes its session store.
       initContainers:
+        # Rebuild image/00-image-build.yaml (277beed-arm64, v1.10 / CUDA 13.5) and replace all
+        # 12 image digests below to activate v1.10 engine/vision changes.
         - name: stage-engram
           image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:b338f88-arm64@sha256:2c3f6754fffb3ab380455de2490f18f3a9e7736abe36a265c225f5413ef60c04
           command: ["/bin/bash", "-ec"]

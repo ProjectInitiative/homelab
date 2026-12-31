@@ -1,0 +1,95 @@
+# Pre-warm Job: downloads the signed DeepSeek-V4.1-Flash-1214-FLARE
+# gb10 TP4 core once into the shared JuiceFS gcache ring PVC
+# (model-cache-ephemeral-v2, LRU-evicting older models across the 4 Sparks).
+# Writes /models/dsv41-1214-flare/.core-path-55111f6 so all 4 serving ranks
+# start immediately with zero duplicate downloads or hostPath staging.
+#
+#   kubectl -n llm-test patch job dsv41-1214-flare-download-v1 --type=merge -p '{"spec":{"suspend":false}}'
+#   kubectl -n llm-test logs -f job/dsv41-1214-flare-download-v1
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dsv41-1214-flare-download-v1
+  namespace: llm-test
+  labels:
+    app: dsv41-1214-flare-download
+    lane: dsv41-1214-flare
+    purpose: model-cache-preload
+spec:
+  suspend: true
+  backoffLimit: 3
+  activeDeadlineSeconds: 21600
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      labels:
+        app: dsv41-1214-flare-download
+        lane: dsv41-1214-flare
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      nodeSelector:
+        gpu: dgx-spark
+        gpu-vendor: nvidia
+        kubernetes.io/hostname: chronometer
+      tolerations:
+        - {key: dgx-spark-dedicated, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: download
+          # Pin @sha256:<digest> after running image/00-image-build.yaml.
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          env:
+            - {name: HF_HOME, value: /models/.cache/huggingface}
+            - {name: HF_HUB_DISABLE_XET, value: "1"}
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: huggingface
+                  key: HF_TOKEN
+                  optional: true
+          args:
+            - |
+              set -euo pipefail
+              REPO="local-inference-lab/DeepSeek-V4.1-Flash-1214-FLARE"
+              REV="55111f629c89355fb364ed3d5d5dd627787b4921"
+              CORES="/models/dsv41-1214-flare/cores"
+              MARKER="/models/.dsv41-1214-flare-downloaded"
+              mkdir -p "$CORES" /models/dsv41-1214-flare/hf-transport
+              rm -f "$MARKER"
+
+              token_args=()
+              if [[ -n "${HF_TOKEN:-}" ]]; then
+                printf '%s\n' "$HF_TOKEN" > /tmp/hf_token
+                chmod 600 /tmp/hf_token
+                token_args=(--token-file /tmp/hf_token)
+              fi
+
+              core_path=$(flare download "${REPO}" \
+                --revision "$REV" \
+                --tensor-parallel 4 \
+                --publisher-keys /config/publisher.json \
+                --cache-dir /models/dsv41-1214-flare/hf-transport \
+                --core-cache "$CORES" \
+                "${token_args[@]}")
+              rm -f /tmp/hf_token
+              test -f "${core_path}/model.safetensors" || { echo "model.safetensors missing in ${core_path}" >&2; exit 1; }
+              printf '%s\n' "$core_path" > "/models/dsv41-1214-flare/.core-path-${REV:0:7}"
+              printf '%s\n' "$REV" > "/models/dsv41-1214-flare/.ready-${REV:0:7}"
+              rm -rf /models/dsv41-1214-flare/hf-transport/*
+              printf '{"repo":"%s","revision":"%s","core_path":"%s","date":"%s"}\n' \
+                "$REPO" "$REV" "$core_path" "$(date -u +%FT%TZ)" > "$MARKER"
+              echo "downloaded $core_path"
+          resources:
+            requests: {cpu: "4", memory: 8Gi}
+            limits: {cpu: "8", memory: 24Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            - {name: flare-config, mountPath: /config, readOnly: true}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: flare-config
+          configMap: {name: dsv41-1214-flare-config, defaultMode: 0444}
