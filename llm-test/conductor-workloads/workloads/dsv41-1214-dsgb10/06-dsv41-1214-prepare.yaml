@@ -37,7 +37,7 @@ spec:
       containers:
         - name: prepare
           # Pin the pushed digest after running image/00-image-build.yaml.
-          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:cc31544-arm64@sha256:1213e4d9e046200b0ea76ed8d1f66a5de6630a6356ec67c048cd787edee09ac5
+          image: local-registry.registry.svc.cluster.local:5000/homelab/dsv41-1214-dsgb10:b338f88-arm64@sha256:2c3f6754fffb3ab380455de2490f18f3a9e7736abe36a265c225f5413ef60c04
           imagePullPolicy: IfNotPresent
           command: ["/bin/bash", "-lc"]
           args:
