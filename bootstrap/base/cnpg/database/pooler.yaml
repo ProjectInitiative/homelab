@@ -1,0 +1,59 @@
+# CloudNativePG PgBouncer Poolers for postgres-cluster.
+# Opt-in: existing direct connections to postgres-cluster-rw:5432 continue
+# working unchanged until each client's host/metaurl is switched to the Pooler
+# Service name below.
+#
+# Sizing note (pair with PR #502 max_connections: '400'):
+#   - Both Poolers run 2 replicas for HA.
+#   - Because PgBouncer allocates default_pool_size per (db, user) pair per
+#     replica, max_db_connections bounds total backend connections per database.
+#   - Worst case across the 2 JuiceFS DBs on session pooler:
+#     2 replicas x 2 dbs x 55 = 220 backends; tx pooler stays small (~30/db/rep).
+#
+# App cutover checklist (separate PRs / OpenBao patches):
+#   - Stateless apps -> postgres-cluster-pooler-tx.postgres-db.svc.cluster.local:5432
+#     (litellm, forgejo, dossier, immich)
+#   - JuiceFS (juicefs, juicefs_cache) -> postgres-cluster-pooler-session.postgres-db.svc.cluster.local:5432
+#     with ?sslmode=disable&max_open_conns=10 in OpenBao (k8s/juicefs/config,
+#     k8s/juicefs-cache/config). Test transaction mode on juicefs-dev first
+#     before moving prod/cache JuiceFS off session mode.
+apiVersion: postgresql.cnpg.io/v1
+kind: Pooler
+metadata:
+  name: postgres-cluster-pooler-tx
+  namespace: postgres-db
+spec:
+  cluster:
+    name: postgres-cluster
+  instances: 2
+  type: rw
+  pgbouncer:
+    poolMode: transaction
+    parameters:
+      max_client_conn: "500"
+      default_pool_size: "15"
+      reserve_pool_size: "5"
+      max_db_connections: "30"
+      max_prepared_statements: "200"
+      server_idle_timeout: "300"
+      query_wait_timeout: "60"
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Pooler
+metadata:
+  name: postgres-cluster-pooler-session
+  namespace: postgres-db
+spec:
+  cluster:
+    name: postgres-cluster
+  instances: 2
+  type: rw
+  pgbouncer:
+    poolMode: session
+    parameters:
+      max_client_conn: "300"
+      default_pool_size: "30"
+      reserve_pool_size: "10"
+      max_db_connections: "55"
+      server_idle_timeout: "300"
+      query_wait_timeout: "60"
