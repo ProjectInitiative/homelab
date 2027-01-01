@@ -419,12 +419,6 @@ spec:
         - name: models
           persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
         - name: local-engram
-          persistentVolumeClaim: {claimName: dsv41-1214-flare-engram-astrolabe}
-        - name: local-engram
-          persistentVolumeClaim: {claimName: dsv41-1214-flare-engram-octant}
-        - name: local-engram
-          persistentVolumeClaim: {claimName: dsv41-1214-flare-engram-chronometer}
-        - name: local-engram
           persistentVolumeClaim: {claimName: dsv41-1214-flare-engram-sextant}
         - name: flare-config
           configMap: {name: dsv41-1214-flare-config, defaultMode: 0555}
@@ -534,6 +528,8 @@ spec:
       volumes:
         - name: models
           persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: local-engram
+          persistentVolumeClaim: {claimName: dsv41-1214-flare-engram-chronometer}
         - name: flare-config
           configMap: {name: dsv41-1214-flare-config, defaultMode: 0555}
         - name: fabric-inventory
@@ -642,6 +638,8 @@ spec:
       volumes:
         - name: models
           persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: local-engram
+          persistentVolumeClaim: {claimName: dsv41-1214-flare-engram-octant}
         - name: flare-config
           configMap: {name: dsv41-1214-flare-config, defaultMode: 0555}
         - name: fabric-inventory
@@ -750,6 +748,8 @@ spec:
       volumes:
         - name: models
           persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: local-engram
+          persistentVolumeClaim: {claimName: dsv41-1214-flare-engram-astrolabe}
         - name: flare-config
           configMap: {name: dsv41-1214-flare-config, defaultMode: 0555}
         - name: fabric-inventory
