@@ -196,7 +196,9 @@ data:
       --embedding-table-cache-size 25GiB
       --embedding-table-workers 4
       --kv-cache-limit memory
-      --memory-limit=-10G
+      # -10G left only ~204 MiB (< 324 MiB min for 33 cont rows + 2048 KV pages)
+      # after 75 GiB TP4 shard + 24.3 GiB resident Engram + ~6.1 GiB runtime.
+      --memory-limit=-6G
     )
 
     if [[ -s /rendezvous/rv.key ]]; then
