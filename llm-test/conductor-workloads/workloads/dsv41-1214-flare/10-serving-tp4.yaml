@@ -195,38 +195,7 @@ data:
       done
     done
 
-    # Build shadow core tree on the local NVMe PVC. Copy model.safetensors as a
-    # real file so std::fs::canonicalize() stays inside /local-engram/shadow;
-    # hardlink local engram-1 files (0 extra bytes, direct O_DIRECT to NVMe);
-    # symlink everything else back to the JuiceFS gcache ring.
-    SHADOW="${LOCAL}/shadow"
-    rm -rf "$SHADOW"
-    mkdir -p "${SHADOW}/weights"
-    cp "${CORE_PATH}/model.safetensors" "${SHADOW}/model.safetensors"
-    chmod 0444 "${SHADOW}/model.safetensors"
-    ln -s "${CORE_PATH}/deployments" "${SHADOW}/deployments"
-    ln -s "${CORE_PATH}/weights/shared" "${SHADOW}/weights/shared"
-    ln -s "${CORE_PATH}/weights/tp4" "${SHADOW}/weights/tp4"
-    for i in $(seq 0 11); do
-      si=$(printf '%02d' "$i")
-      if (( i >= s_start && i <= s_end )); then
-        mkdir -p "${SHADOW}/weights/shard-${si}"
-        for f in "${CORE_PATH}/weights/shard-${si}"/*; do
-          base=$(basename "$f")
-          case "$base" in
-            engram-1-weights.safetensors|engram-1-scales.safetensors)
-              ln -f "${LOCAL}/shard-${si}/${base}" "${SHADOW}/weights/shard-${si}/${base}"
-              ;;
-            *)
-              ln -s "$f" "${SHADOW}/weights/shard-${si}/${base}"
-              ;;
-          esac
-        done
-      else
-        ln -s "${CORE_PATH}/weights/shard-${si}" "${SHADOW}/weights/shard-${si}"
-      fi
-    done
-    echo "rank ${rank}: shadow core ready at ${SHADOW} (local shards ${s_start}..${s_end})"
+    echo "rank ${rank}: local engram-1 ready at ${LOCAL} (shards ${s_start}..${s_end})"
 
   launch-rank.sh: |
     #!/usr/bin/env bash
@@ -243,11 +212,7 @@ data:
     done
     test -n "$CORE_PATH" || { echo "rank ${rank}: gcache ring core path missing under ${BASE}" >&2; exit 1; }
     MODEL_FILE="${CORE_PATH}/model.safetensors"
-    if [[ -f /local-engram/shadow/model.safetensors ]]; then
-      MODEL_FILE="/local-engram/shadow/model.safetensors"
-    fi
     test -f "$MODEL_FILE" || { echo "rank ${rank}: missing ${MODEL_FILE}" >&2; exit 1; }
-    echo "rank ${rank}: using MODEL_FILE=${MODEL_FILE}"
 
     python3 /config/write-flare-config.py
 
@@ -411,7 +376,12 @@ spec:
             limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
-            - {name: local-engram, mountPath: /local-engram, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-00/engram-1-weights.safetensors, subPath: shard-00/engram-1-weights.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-00/engram-1-scales.safetensors, subPath: shard-00/engram-1-scales.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-01/engram-1-weights.safetensors, subPath: shard-01/engram-1-weights.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-01/engram-1-scales.safetensors, subPath: shard-01/engram-1-scales.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-02/engram-1-weights.safetensors, subPath: shard-02/engram-1-weights.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-02/engram-1-scales.safetensors, subPath: shard-02/engram-1-scales.safetensors, readOnly: true}
             - {name: flare-config, mountPath: /config, readOnly: true}
             - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
             - {name: rendezvous-token, mountPath: /rendezvous, readOnly: true}
@@ -521,7 +491,12 @@ spec:
             limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
-            - {name: local-engram, mountPath: /local-engram, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-03/engram-1-weights.safetensors, subPath: shard-03/engram-1-weights.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-03/engram-1-scales.safetensors, subPath: shard-03/engram-1-scales.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-04/engram-1-weights.safetensors, subPath: shard-04/engram-1-weights.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-04/engram-1-scales.safetensors, subPath: shard-04/engram-1-scales.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-05/engram-1-weights.safetensors, subPath: shard-05/engram-1-weights.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-05/engram-1-scales.safetensors, subPath: shard-05/engram-1-scales.safetensors, readOnly: true}
             - {name: flare-config, mountPath: /config, readOnly: true}
             - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
             - {name: rendezvous-token, mountPath: /rendezvous, readOnly: true}
@@ -631,7 +606,12 @@ spec:
             limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
-            - {name: local-engram, mountPath: /local-engram, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-06/engram-1-weights.safetensors, subPath: shard-06/engram-1-weights.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-06/engram-1-scales.safetensors, subPath: shard-06/engram-1-scales.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-07/engram-1-weights.safetensors, subPath: shard-07/engram-1-weights.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-07/engram-1-scales.safetensors, subPath: shard-07/engram-1-scales.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-08/engram-1-weights.safetensors, subPath: shard-08/engram-1-weights.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-08/engram-1-scales.safetensors, subPath: shard-08/engram-1-scales.safetensors, readOnly: true}
             - {name: flare-config, mountPath: /config, readOnly: true}
             - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
             - {name: rendezvous-token, mountPath: /rendezvous, readOnly: true}
@@ -741,7 +721,12 @@ spec:
             limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
-            - {name: local-engram, mountPath: /local-engram, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-09/engram-1-weights.safetensors, subPath: shard-09/engram-1-weights.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-09/engram-1-scales.safetensors, subPath: shard-09/engram-1-scales.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-10/engram-1-weights.safetensors, subPath: shard-10/engram-1-weights.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-10/engram-1-scales.safetensors, subPath: shard-10/engram-1-scales.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-11/engram-1-weights.safetensors, subPath: shard-11/engram-1-weights.safetensors, readOnly: true}
+            - {name: local-engram, mountPath: /models/dsv41-1214-flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-202701010659/weights/shard-11/engram-1-scales.safetensors, subPath: shard-11/engram-1-scales.safetensors, readOnly: true}
             - {name: flare-config, mountPath: /config, readOnly: true}
             - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
             - {name: rendezvous-token, mountPath: /rendezvous, readOnly: true}
