@@ -299,6 +299,13 @@ catalog:
           # as juicefs-creds-cache in juicefs-platform.
           path: "juicefs-cache/config"
           destination: "juicefs-creds-cache"
+          destinationExcludes:
+            - "^metaurl$"
+          destinationTemplates:
+            # Keep Postgres host/pooler/tuning in Git; OpenBao only supplies
+            # username/password. Switch host to postgres-cluster-pooler-session
+            # after PR #503 rolls out.
+            metaurl: "postgres://{{ .Secrets.username }}:{{ urlquery .Secrets.password }}@postgres-cluster-rw.postgres-db.svc.cluster.local:5432/juicefs_cache?sslmode=disable&max_open_conns=10"
     sources:
       - repoURL: https://juicedata.github.io/charts/
         chart: juicefs-csi-driver
@@ -349,6 +356,13 @@ catalog:
           mount: k8s
           path: "juicefs/config"
           destination: "juicefs-creds"
+          destinationExcludes:
+            - "^metaurl$"
+          destinationTemplates:
+            # Keep Postgres host/pooler/tuning in Git; OpenBao only supplies
+            # username/password. Switch host to postgres-cluster-pooler-session
+            # after PR #503 rolls out.
+            metaurl: "postgres://{{ .Secrets.username }}:{{ urlquery .Secrets.password }}@postgres-cluster-rw.postgres-db.svc.cluster.local:5432/juicefs?sslmode=disable&max_open_conns=10"
         - name: juicefs-key
           mount: k8s
           path: "juicefs/pem"
@@ -363,6 +377,13 @@ catalog:
           # openbao-record-cache.example.md.
           path: "juicefs-cache/config"
           destination: "juicefs-creds-cache"
+          destinationExcludes:
+            - "^metaurl$"
+          destinationTemplates:
+            # Keep Postgres host/pooler/tuning in Git; OpenBao only supplies
+            # username/password. Switch host to postgres-cluster-pooler-session
+            # after PR #503 rolls out.
+            metaurl: "postgres://{{ .Secrets.username }}:{{ urlquery .Secrets.password }}@postgres-cluster-rw.postgres-db.svc.cluster.local:5432/juicefs_cache?sslmode=disable&max_open_conns=10"
           # Secret pre-existed from the out-of-band October setup (un-owned,
           # no VSO owner labels). overwrite is now the generator default; this
           # entry was the original adopt-and-own case (keel 2026-10-30).
