@@ -200,7 +200,13 @@ data:
     )
 
     if [[ -s /rendezvous/rv.key ]]; then
-      COMMON_ARGS+=(--rendezvous-token-file /rendezvous/rv.key)
+      # Copy out of the Secret volume mount: Kubernetes exposes Secret keys via
+      # atomic `..data/rv.key` symlinks, and Hyperflare opens the token file
+      # with O_NOFOLLOW (os error 40: Too many levels of symbolic links).
+      mkdir -p /tmp/flare
+      cp /rendezvous/rv.key /tmp/flare/rv.key
+      chmod 600 /tmp/flare/rv.key
+      COMMON_ARGS+=(--rendezvous-token-file /tmp/flare/rv.key)
     else
       echo "rank ${rank}: WARN: /rendezvous/rv.key absent; running plaintext rendezvous on cluster network" >&2
     fi
