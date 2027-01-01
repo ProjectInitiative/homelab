@@ -148,6 +148,86 @@ data:
     rm -rf "${TRANSPORT:?}"/*
     echo "rank 0: staged ${core_path} on gcache ring"
 
+  stage-local-engram.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rank="${RANK:?RANK required (0-3)}"
+    REV="55111f629c89355fb364ed3d5d5dd627787b4921"
+    BASE="/models/dsv41-1214-flare"
+    LOCAL="/local-engram"
+    CORE_PATH=""
+    for pf in "${BASE}/.core-path-${REV:0:7}" "${BASE}/.core-path-${REV:0:7}-r${rank}"; do
+      if [[ -s "$pf" ]]; then
+        CORE_PATH="$(cat "$pf")"
+        break
+      fi
+    done
+    test -n "$CORE_PATH" || { echo "rank ${rank}: core path missing under ${BASE}" >&2; exit 1; }
+    test -f "${CORE_PATH}/model.safetensors" || { echo "rank ${rank}: missing ${CORE_PATH}/model.safetensors" >&2; exit 1; }
+
+    s_start=$((rank * 3))
+    s_end=$((s_start + 2))
+    marker="${LOCAL}/.core-path-${REV:0:7}"
+    if [[ -f "$marker" ]] && [[ "$(cat "$marker")" != "$CORE_PATH" ]]; then
+      echo "rank ${rank}: core path changed; refreshing ${LOCAL}"
+      rm -rf "${LOCAL:?}/shadow" "${LOCAL}"/shard-*
+    fi
+    printf '%s\n' "$CORE_PATH" > "$marker"
+
+    for i in $(seq "$s_start" "$s_end"); do
+      si=$(printf '%02d' "$i")
+      mkdir -p "${LOCAL}/shard-${si}"
+      for fname in engram-1-weights.safetensors engram-1-scales.safetensors; do
+        src="${CORE_PATH}/weights/shard-${si}/${fname}"
+        dst="${LOCAL}/shard-${si}/${fname}"
+        src_sz=$(stat -c '%s' "$src")
+        if [[ -f "$dst" ]] && [[ "$(stat -c '%s' "$dst")" == "$src_sz" ]]; then
+          echo "rank ${rank}: local ${si}/${fname} OK (${src_sz} B)"
+          continue
+        fi
+        echo "rank ${rank}: copying ${si}/${fname} (${src_sz} B) -> local NVMe..."
+        rm -f "${dst}.tmp" "$dst"
+        cp "$src" "${dst}.tmp"
+        chmod 0444 "${dst}.tmp"
+        mv "${dst}.tmp" "$dst"
+        got_sz=$(stat -c '%s' "$dst")
+        test "$got_sz" = "$src_sz" || { echo "rank ${rank}: size mismatch for ${dst}: ${got_sz} != ${src_sz}" >&2; exit 1; }
+      done
+    done
+
+    # Build shadow core tree on the local NVMe PVC. Copy model.safetensors as a
+    # real file so std::fs::canonicalize() stays inside /local-engram/shadow;
+    # hardlink local engram-1 files (0 extra bytes, direct O_DIRECT to NVMe);
+    # symlink everything else back to the JuiceFS gcache ring.
+    SHADOW="${LOCAL}/shadow"
+    rm -rf "$SHADOW"
+    mkdir -p "${SHADOW}/weights"
+    cp "${CORE_PATH}/model.safetensors" "${SHADOW}/model.safetensors"
+    chmod 0444 "${SHADOW}/model.safetensors"
+    ln -s "${CORE_PATH}/deployments" "${SHADOW}/deployments"
+    ln -s "${CORE_PATH}/weights/shared" "${SHADOW}/weights/shared"
+    ln -s "${CORE_PATH}/weights/tp4" "${SHADOW}/weights/tp4"
+    for i in $(seq 0 11); do
+      si=$(printf '%02d' "$i")
+      if (( i >= s_start && i <= s_end )); then
+        mkdir -p "${SHADOW}/weights/shard-${si}"
+        for f in "${CORE_PATH}/weights/shard-${si}"/*; do
+          base=$(basename "$f")
+          case "$base" in
+            engram-1-weights.safetensors|engram-1-scales.safetensors)
+              ln -f "${LOCAL}/shard-${si}/${base}" "${SHADOW}/weights/shard-${si}/${base}"
+              ;;
+            *)
+              ln -s "$f" "${SHADOW}/weights/shard-${si}/${base}"
+              ;;
+          esac
+        done
+      else
+        ln -s "${CORE_PATH}/weights/shard-${si}" "${SHADOW}/weights/shard-${si}"
+      fi
+    done
+    echo "rank ${rank}: shadow core ready at ${SHADOW} (local shards ${s_start}..${s_end})"
+
   launch-rank.sh: |
     #!/usr/bin/env bash
     set -euo pipefail
@@ -163,7 +243,11 @@ data:
     done
     test -n "$CORE_PATH" || { echo "rank ${rank}: gcache ring core path missing under ${BASE}" >&2; exit 1; }
     MODEL_FILE="${CORE_PATH}/model.safetensors"
+    if [[ -f /local-engram/shadow/model.safetensors ]]; then
+      MODEL_FILE="/local-engram/shadow/model.safetensors"
+    fi
     test -f "$MODEL_FILE" || { echo "rank ${rank}: missing ${MODEL_FILE}" >&2; exit 1; }
+    echo "rank ${rank}: using MODEL_FILE=${MODEL_FILE}"
 
     python3 /config/write-flare-config.py
 
@@ -264,6 +348,16 @@ spec:
           volumeMounts:
             - {name: models, mountPath: /models}
             - {name: flare-config, mountPath: /config, readOnly: true}
+        - name: stage-local-engram
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/config/stage-local-engram.sh"]
+          env:
+            - {name: RANK, value: "0"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: local-engram, mountPath: /local-engram}
+            - {name: flare-config, mountPath: /config, readOnly: true}
         - name: reclaim-vm-cache
           image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
           imagePullPolicy: IfNotPresent
@@ -317,12 +411,21 @@ spec:
             limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
+            - {name: local-engram, mountPath: /local-engram, readOnly: true}
             - {name: flare-config, mountPath: /config, readOnly: true}
             - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
             - {name: rendezvous-token, mountPath: /rendezvous, readOnly: true}
       volumes:
         - name: models
           persistentVolumeClaim: {claimName: model-cache-ephemeral-v2}
+        - name: local-engram
+          persistentVolumeClaim: {claimName: dsv41-1214-flare-engram-astrolabe}
+        - name: local-engram
+          persistentVolumeClaim: {claimName: dsv41-1214-flare-engram-octant}
+        - name: local-engram
+          persistentVolumeClaim: {claimName: dsv41-1214-flare-engram-chronometer}
+        - name: local-engram
+          persistentVolumeClaim: {claimName: dsv41-1214-flare-engram-sextant}
         - name: flare-config
           configMap: {name: dsv41-1214-flare-config, defaultMode: 0555}
         - name: fabric-inventory
@@ -374,6 +477,16 @@ spec:
           volumeMounts:
             - {name: models, mountPath: /models}
             - {name: flare-config, mountPath: /config, readOnly: true}
+        - name: stage-local-engram
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/config/stage-local-engram.sh"]
+          env:
+            - {name: RANK, value: "1"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: local-engram, mountPath: /local-engram}
+            - {name: flare-config, mountPath: /config, readOnly: true}
         - name: reclaim-vm-cache
           image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
           imagePullPolicy: IfNotPresent
@@ -414,6 +527,7 @@ spec:
             limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
+            - {name: local-engram, mountPath: /local-engram, readOnly: true}
             - {name: flare-config, mountPath: /config, readOnly: true}
             - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
             - {name: rendezvous-token, mountPath: /rendezvous, readOnly: true}
@@ -471,6 +585,16 @@ spec:
           volumeMounts:
             - {name: models, mountPath: /models}
             - {name: flare-config, mountPath: /config, readOnly: true}
+        - name: stage-local-engram
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/config/stage-local-engram.sh"]
+          env:
+            - {name: RANK, value: "2"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: local-engram, mountPath: /local-engram}
+            - {name: flare-config, mountPath: /config, readOnly: true}
         - name: reclaim-vm-cache
           image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
           imagePullPolicy: IfNotPresent
@@ -511,6 +635,7 @@ spec:
             limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
+            - {name: local-engram, mountPath: /local-engram, readOnly: true}
             - {name: flare-config, mountPath: /config, readOnly: true}
             - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
             - {name: rendezvous-token, mountPath: /rendezvous, readOnly: true}
@@ -568,6 +693,16 @@ spec:
           volumeMounts:
             - {name: models, mountPath: /models}
             - {name: flare-config, mountPath: /config, readOnly: true}
+        - name: stage-local-engram
+          image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
+          imagePullPolicy: IfNotPresent
+          command: ["/config/stage-local-engram.sh"]
+          env:
+            - {name: RANK, value: "3"}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: local-engram, mountPath: /local-engram}
+            - {name: flare-config, mountPath: /config, readOnly: true}
         - name: reclaim-vm-cache
           image: local-registry.registry.svc.cluster.local:5000/homelab/flare-runtime:v0.8.1-arm64@sha256:c1027bf9a4fb39700684d437d8f67af800a059979f4dc22db57f07b21089ada9
           imagePullPolicy: IfNotPresent
@@ -608,6 +743,7 @@ spec:
             limits: {memory: 112Gi, nvidia.com/gpu: "1", rdma/hca_shared_devices: "1"}
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
+            - {name: local-engram, mountPath: /local-engram, readOnly: true}
             - {name: flare-config, mountPath: /config, readOnly: true}
             - {name: fabric-inventory, mountPath: /etc/dgx-spark/rdma-fabric.json, readOnly: true}
             - {name: rendezvous-token, mountPath: /rendezvous, readOnly: true}
