@@ -279,8 +279,21 @@ class ClusterAppsChart(Chart):
                     # the rare case a manual secret must never be clobbered.
                     **({"overwrite": secret_item["overwrite"]} if "overwrite" in secret_item else {"overwrite": True}),
                 }
-                if "destinationIncludes" in secret_item:
-                    destination["transformation"] = {"includes": secret_item["destinationIncludes"]}
+                if (
+                    "destinationIncludes" in secret_item
+                    or "destinationExcludes" in secret_item
+                    or "destinationTemplates" in secret_item
+                ):
+                    transformation = {}
+                    if "destinationIncludes" in secret_item:
+                        transformation["includes"] = secret_item["destinationIncludes"]
+                    if "destinationExcludes" in secret_item:
+                        transformation["excludes"] = secret_item["destinationExcludes"]
+                    if "destinationTemplates" in secret_item:
+                        transformation["templates"] = {
+                            k: {"text": v} for k, v in secret_item["destinationTemplates"].items()
+                        }
+                    destination["transformation"] = transformation
 
                 vss_manifest = {
                     "apiVersion": "secrets.hashicorp.com/v1beta1",
