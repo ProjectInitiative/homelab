@@ -33,6 +33,28 @@ apps:
               }
             ]
           }
+        helperPod.yaml: |-
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: helper-pod
+            namespace: local-path-storage
+          spec:
+            priorityClassName: system-node-critical
+            tolerations:
+              - key: node.kubernetes.io/disk-pressure
+                operator: Exists
+                effect: NoSchedule
+              - key: dgx-spark-dedicated
+                operator: Equal
+                value: "true"
+                effect: NoSchedule
+            containers:
+              - name: helper-pod
+                image: busybox:latest
+                imagePullPolicy: IfNotPresent
+                resources:
+                  {}
     patchTarget:
       kind: ConfigMap
       name: local-path-config
