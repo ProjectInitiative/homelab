@@ -3,5 +3,6 @@ kind: Kustomization
 
 resources:
   - 05-dsv41-1214-flare-download.yaml
+  - 08-local-engram-pvcs.yaml
   - 10-serving-tp4.yaml
   - managed-workload.yaml

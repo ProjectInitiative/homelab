@@ -1,0 +1,128 @@
+# Static node-affine local NVMe PV/PVC pairs for each TP4 rank's disk-backed
+# Engram table (engram-1-weights + engram-1-scales, 3 of 12 LCM shards =
+# ~23.85 GiB/Spark). Follows llm-test/dsv41-parity/07-pack-engram-local.yaml
+# and bypasses local-path-provisioner's helper-pod (which lacks the
+# dgx-spark-dedicated toleration).
+#
+# Host dir /mnt/local-provisioner/nvme-cache/dsv41-1214-flare-engram must exist
+# on all 4 Sparks (pre-created 2027-01-01).
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: dsv41-1214-flare-engram-sextant
+spec:
+  capacity: {storage: 32Gi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-path-nvme-sticky
+  volumeMode: Filesystem
+  local:
+    path: /mnt/local-provisioner/nvme-cache/dsv41-1214-flare-engram
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [sextant]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dsv41-1214-flare-engram-sextant
+  namespace: llm-test
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path-nvme-sticky
+  volumeName: dsv41-1214-flare-engram-sextant
+  resources:
+    requests: {storage: 32Gi}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: dsv41-1214-flare-engram-chronometer
+spec:
+  capacity: {storage: 32Gi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-path-nvme-sticky
+  volumeMode: Filesystem
+  local:
+    path: /mnt/local-provisioner/nvme-cache/dsv41-1214-flare-engram
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [chronometer]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dsv41-1214-flare-engram-chronometer
+  namespace: llm-test
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path-nvme-sticky
+  volumeName: dsv41-1214-flare-engram-chronometer
+  resources:
+    requests: {storage: 32Gi}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: dsv41-1214-flare-engram-octant
+spec:
+  capacity: {storage: 32Gi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-path-nvme-sticky
+  volumeMode: Filesystem
+  local:
+    path: /mnt/local-provisioner/nvme-cache/dsv41-1214-flare-engram
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [octant]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dsv41-1214-flare-engram-octant
+  namespace: llm-test
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path-nvme-sticky
+  volumeName: dsv41-1214-flare-engram-octant
+  resources:
+    requests: {storage: 32Gi}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: dsv41-1214-flare-engram-astrolabe
+spec:
+  capacity: {storage: 32Gi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-path-nvme-sticky
+  volumeMode: Filesystem
+  local:
+    path: /mnt/local-provisioner/nvme-cache/dsv41-1214-flare-engram
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [astrolabe]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dsv41-1214-flare-engram-astrolabe
+  namespace: llm-test
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path-nvme-sticky
+  volumeName: dsv41-1214-flare-engram-astrolabe
+  resources:
+    requests: {storage: 32Gi}
