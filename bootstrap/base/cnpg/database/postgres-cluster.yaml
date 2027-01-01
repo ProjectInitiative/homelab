@@ -14,7 +14,9 @@ spec:
   # Basic PostgreSQL configuration
   postgresql:
     parameters:
-      max_connections: '200'
+      # Raised from 200 after 2027-01-01 SQLSTATE 53300 exhaustion under
+      # concurrent JuiceFS metadata bursts (max_open_conns defaults to 0).
+      max_connections: '400'
       shared_buffers: '512MB'
 
   # Defines the storage configuration for the database

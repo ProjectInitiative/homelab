@@ -11,7 +11,7 @@
 #     bucket=https://<garage-s3-endpoint>/juicefs-mc-cache \
 #     access_key=<GARAGE-ACCESS-KEY> \
 #     secret_key=<GARAGE-SECRET-KEY> \
-#     metaurl=postgres://juicefs_cache_user:<DB-PASSWORD>@postgres-rw.postgres-db.svc.cluster.local:5432/juicefs_cache \
+#     metaurl=postgres://juicefs_cache_user:<DB-PASSWORD>@postgres-rw.postgres-db.svc.cluster.local:5432/juicefs_cache?sslmode=disable&max_open_conns=10 \
 #     username=juicefs_cache_user \
 #     password=<DB-PASSWORD>
 #
