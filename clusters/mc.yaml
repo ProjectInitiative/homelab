@@ -360,10 +360,15 @@ apps:
           # (e.g. 4 KiB Engram lookups) hit the 200G RDMA peer cache ring instead
           # of bypassing gcache to Garage S3. Modestly raised prefetch/downloads
           # under the 12Gi limit + GOMEMLIMIT=2500MiB (live RSS ~130 MiB).
+          # 2027-01-01: bumped 59fc584d -> 658b91be (fix/gcache-conn-pool, RISK-0062):
+          # fixes CsExtend cacheFile.ReadAt truncation (rend%csBlock==0 > cf.length
+          # returned 0/EOF and truncated 786432/840640 B tail chunks to 704512 B),
+          # NewOffPage(0) panic at exact ReadAll boundaries (0x20000), and permanent
+          # RingClient peer eviction (adds 30s half-open cooldown).
           - pvcSelector:
               matchName: model-cache-ephemeral-v2
               matchStorageClassName: juicefs-cache-sc
-            ceMountImage: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:59fc584d-rdma-arm64@sha256:1e96bd4420e4e260273b33a9025b53c6a4835b08c7c01ee21297b3c999ffbaa7
+            ceMountImage: local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:658b91be-rdma-arm64@sha256:b1b929c811f7d550333f8b22dfed0e40b523b06cce1b7f27dd7fec66d9d1c0f5
             hostNetwork: true
             dnsPolicy: ClusterFirstWithHostNet
             # 2026-12-12: 2p5 expert reads OOMKilled this mount at 6Gi and
